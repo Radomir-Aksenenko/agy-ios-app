@@ -1,7 +1,42 @@
 import Foundation
+import ObjectiveC
 import SwiftUI
 import UIKit
 import WebKit
+
+private final class CleanWKWebView: WKWebView {
+    override var inputAccessoryView: UIView? { nil }
+
+    func hideKeyboardAccessoryBar() {
+        guard let contentView = scrollView.subviews.first(where: {
+            String(describing: type(of: $0)).hasPrefix("WKContent")
+        }) else { return }
+
+        let currentName = String(describing: type(of: contentView))
+        if currentName.hasSuffix("_NoInputAccessory") { return }
+
+        let noInputClassName = "\(currentName)_NoInputAccessory"
+        var targetClass: AnyClass? = NSClassFromString(noInputClassName)
+        if targetClass == nil {
+            guard let superClass = object_getClass(contentView),
+                  let newClass = objc_allocateClassPair(superClass, noInputClassName, 0) else {
+                return
+            }
+            let nilBlock: @convention(block) (AnyObject) -> UIView? = { _ in nil }
+            let imp = imp_implementationWithBlock(nilBlock)
+            let sel = #selector(getter: UIResponder.inputAccessoryView)
+            if let method = class_getInstanceMethod(UIResponder.self, sel),
+               let types = method_getTypeEncoding(method) {
+                class_addMethod(newClass, sel, imp, types)
+            }
+            objc_registerClassPair(newClass)
+            targetClass = newClass
+        }
+        if let targetClass {
+            object_setClass(contentView, targetClass)
+        }
+    }
+}
 
 extension Notification.Name {
     static let agyDeviceDidShake = Notification.Name("agyDeviceDidShake")
@@ -341,7 +376,7 @@ struct RemoteWebView: UIViewRepresentable {
         ucc.add(context.coordinator, name: "agyNotify")
         cfg.userContentController = ucc
 
-        let webView = WKWebView(frame: .zero, configuration: cfg)
+        let webView = CleanWKWebView(frame: .zero, configuration: cfg)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
@@ -356,6 +391,7 @@ struct RemoteWebView: UIViewRepresentable {
         webView.scrollView.keyboardDismissMode = .interactive
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.pageZoom = CGFloat(max(75, min(125, zoomPercent))) / 100.0
+        webView.hideKeyboardAccessoryBar()
 
         // Clean Safari UA so Google Sign-In works without 403 disallowed_useragent
         webView.customUserAgent = desktopUserAgent
@@ -420,6 +456,10 @@ struct RemoteWebView: UIViewRepresentable {
                     }
                 }
             ]
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            (webView as? CleanWKWebView)?.hideKeyboardAccessoryBar()
         }
 
         func webView(
