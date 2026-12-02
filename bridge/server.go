@@ -38,6 +38,10 @@ type BridgeServer struct {
 	modelsCache   []ModelInfo
 	modelsCacheAt time.Time
 
+	quotaMu      sync.Mutex
+	quotaCache   *QuotaResponse
+	quotaCacheAt time.Time
+
 	runsMu     sync.Mutex
 	activeRuns map[string]*activeRun
 }
@@ -80,6 +84,7 @@ func (s *BridgeServer) Handler() http.Handler {
 	mux.HandleFunc("/pair", s.handlePairPage)
 	mux.HandleFunc("/api/v1/health", s.requireAuth(s.handleHealth))
 	mux.HandleFunc("/api/v1/models", s.requireAuth(s.handleModels))
+	mux.HandleFunc("/api/v1/quota", s.requireAuth(s.handleQuota))
 	mux.HandleFunc("/api/v1/settings", s.requireAuth(s.handleSettings))
 	mux.HandleFunc("/api/v1/customizations", s.requireAuth(s.handleCustomizations))
 	mux.HandleFunc("/api/v1/skills/content", s.requireAuth(s.handleSkillContent))
@@ -153,6 +158,20 @@ func (s *BridgeServer) handleModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"models": models})
+}
+
+func (s *BridgeServer) handleQuota(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	force := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
+	resp, err := s.fetchQuotas(r.Context(), force)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *BridgeServer) handleWorkspace(w http.ResponseWriter, r *http.Request) {
@@ -336,7 +355,10 @@ func (s *BridgeServer) handleConversationSubroutes(w http.ResponseWriter, r *htt
 				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 				return
 			}
-			items := scanConversationMedia(filepath.Join(s.opts.BrainDir, convID))
+			items := scanConversationMedia(s.resolveConversationBrainDir(convID))
+			if linkedID := s.getLinkedCLIConversation(convID); linkedID != "" && linkedID != convID {
+				items = append(items, scanConversationMedia(s.resolveConversationBrainDir(linkedID))...)
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"media": items})
 			return
 		}

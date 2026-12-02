@@ -315,7 +315,36 @@ func inferTitleFromTranscript(convDir string) string {
 }
 
 func (s *BridgeServer) readTranscript(convID string) (*TranscriptResponse, error) {
-	convDir := filepath.Join(s.opts.BrainDir, convID)
+	convDir := s.resolveConversationBrainDir(convID)
+	resp, err := s.readSingleBrainTranscript(convID, convDir)
+	if err != nil {
+		return nil, err
+	}
+
+	// If a Desktop conversation was continued from mobile via a linked CLI chat, merge the continuation turns seamlessly.
+	if linkedID := s.getLinkedCLIConversation(convID); linkedID != "" && linkedID != convID {
+		linkedDir := s.resolveConversationBrainDir(linkedID)
+		if linkedResp, lerr := s.readSingleBrainTranscript(linkedID, linkedDir); lerr == nil && linkedResp != nil {
+			baseStep := resp.TotalSteps
+			for _, m := range linkedResp.Messages {
+				m.StepIndex += baseStep
+				resp.Messages = append(resp.Messages, m)
+			}
+			resp.Media = append(resp.Media, linkedResp.Media...)
+			resp.TotalSteps += linkedResp.TotalSteps
+			if linkedResp.IsRunning {
+				resp.IsRunning = true
+				resp.WorkingStatus = linkedResp.WorkingStatus
+			}
+			if linkedResp.UpdatedAt > resp.UpdatedAt {
+				resp.UpdatedAt = linkedResp.UpdatedAt
+			}
+		}
+	}
+	return resp, nil
+}
+
+func (s *BridgeServer) readSingleBrainTranscript(convID, convDir string) (*TranscriptResponse, error) {
 	media := scanConversationMedia(convDir)
 
 	tp := filepath.Join(convDir, ".system_generated", "logs", "transcript.jsonl")

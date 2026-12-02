@@ -216,4 +216,10 @@ func TestBridgeSecurityAndTranscript(t *testing.T) {
 	if strings.Contains(red, "SUPER_SECRET_123") {
 		t.Fatalf("secret leaked in MCP detail: %s", red)
 	}
+
+	// 10. Quota /usage parser
+	parsedQuota := parseUsageOutput("Gemini Models\tWeekly Limit Remaining\t87%\t2026-12-08T06:08:15Z\nGemini Models\tFive Hour Limit Remaining\t83%\t2026-12-02T04:10:19Z\n")
+	if len(parsedQuota) != 2 || parsedQuota[0].RemainingPercent != 87 || parsedQuota[1].RemainingPercent != 83 {
+		t.Fatalf("unexpected parsed quotas: %+v", parsedQuota)
+	}
 }

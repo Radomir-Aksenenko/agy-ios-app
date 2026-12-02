@@ -75,6 +75,7 @@ type AntigravitySettings struct {
 	DisableSlashCommands bool                   `json:"disableSlashCommands"`
 	Notifications        bool                   `json:"notifications"`
 	Sandbox              bool                   `json:"sandbox"`
+	UseG1Credits         bool                   `json:"useG1Credits"`
 	ColorScheme          string                 `json:"colorScheme"`
 	PickerGrouping       string                 `json:"pickerGrouping"`
 	HistorySize          int                    `json:"historySize"`
@@ -147,6 +148,7 @@ func (s *BridgeServer) readAntigravitySettings() (*AntigravitySettings, error) {
 		DisableSlashCommands: getBool(rawMap, "disableSlashCommands", false),
 		Notifications:        getBool(rawMap, "notifications", false),
 		Sandbox:              getBool(rawMap, "sandbox", false),
+		UseG1Credits:         getBool(rawMap, "useG1Credits", false),
 		ColorScheme:          getStr(rawMap, "colorScheme", "dark"),
 		PickerGrouping:       getStr(rawMap, "pickerGrouping", "none"),
 		HistorySize:          getInt(rawMap, "historySize", 2000),
@@ -182,6 +184,7 @@ func (s *BridgeServer) writeAntigravitySettings(patch map[string]any) (*Antigrav
 		"disableSlashCommands": true,
 		"notifications":        true,
 		"sandbox":              true,
+		"useG1Credits":         true,
 		"colorScheme":          true,
 		"pickerGrouping":       true,
 		"historySize":          true,

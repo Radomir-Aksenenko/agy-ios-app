@@ -84,6 +84,7 @@ struct AntigravitySettings: Codable, Equatable, Sendable {
     var disableSlashCommands: Bool
     var notifications: Bool
     var sandbox: Bool
+    var useG1Credits: Bool
     var colorScheme: String
     var pickerGrouping: String
     var historySize: Int
@@ -100,6 +101,7 @@ struct AntigravitySettings: Codable, Equatable, Sendable {
         disableSlashCommands: Bool = false,
         notifications: Bool = false,
         sandbox: Bool = false,
+        useG1Credits: Bool = false,
         colorScheme: String = "dark",
         pickerGrouping: String = "none",
         historySize: Int = 2000,
@@ -115,12 +117,61 @@ struct AntigravitySettings: Codable, Equatable, Sendable {
         self.disableSlashCommands = disableSlashCommands
         self.notifications = notifications
         self.sandbox = sandbox
+        self.useG1Credits = useG1Credits
         self.colorScheme = colorScheme
         self.pickerGrouping = pickerGrouping
         self.historySize = historySize
         self.trustedWorkspaces = trustedWorkspaces
         self.permissionAllow = permissionAllow
         self.permissionDeny = permissionDeny
+    }
+}
+
+struct QuotaEntry: Codable, Identifiable, Hashable, Sendable {
+    var id: String { "\(group)-\(limitName)" }
+    let group: String
+    let limitName: String
+    let remainingPercent: Int
+    let resetAt: String?
+
+    var formattedReset: String {
+        guard let resetAt, !resetAt.isEmpty else { return "" }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let date = iso.date(from: resetAt) ?? ISO8601DateFormatter().date(from: resetAt)
+        guard let date else { return resetAt }
+        let diff = Int(date.timeIntervalSinceNow)
+        if diff <= 0 { return "Refreshing soon" }
+        let days = diff / 86400
+        let hours = (diff % 86400) / 3600
+        let mins = (diff % 3600) / 60
+        if days > 0 {
+            return "Resets in \(days)d \(hours)h"
+        } else if hours > 0 {
+            return "Resets in \(hours)h \(mins)m"
+        } else {
+            return "Resets in \(max(1, mins))m"
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case group
+        case limitName = "limit_name"
+        case remainingPercent = "remaining_percent"
+        case resetAt = "reset_at"
+    }
+}
+
+struct QuotaResponse: Codable, Sendable {
+    let quotas: [QuotaEntry]
+    let useG1Credits: Bool
+    let fetchedAt: String
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case quotas, error
+        case useG1Credits = "use_g1_credits"
+        case fetchedAt = "fetched_at"
     }
 }
 

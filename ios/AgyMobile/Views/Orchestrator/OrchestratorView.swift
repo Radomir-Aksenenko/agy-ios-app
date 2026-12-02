@@ -37,6 +37,27 @@ struct OrchestratorView: View {
     var body: some View {
         NavigationStack {
             List {
+                // Live Quotas & Limits
+                Section {
+                    QuotaSectionContent()
+                } header: {
+                    HStack {
+                        Text("Quotas & Limits")
+                        Spacer()
+                        Button {
+                            Task { await appState.refreshQuota(force: true) }
+                        } label: {
+                            if appState.isLoadingQuota {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.caption.weight(.semibold))
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
                 // Orchestrator Engine Selector
                 Section {
                     if orchestratorModels.isEmpty {

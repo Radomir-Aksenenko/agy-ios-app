@@ -79,6 +79,25 @@ struct SettingsView: View {
                         }
                     }
 
+                    // Live Model Quotas & Limits
+                    Section {
+                        QuotaSectionContent()
+                        Button {
+                            Task { await appState.refreshQuota(force: true) }
+                        } label: {
+                            HStack {
+                                Label("Refresh Quotas", systemImage: "arrow.clockwise")
+                                Spacer()
+                                if appState.isLoadingQuota {
+                                    ProgressView().controlSize(.small)
+                                }
+                            }
+                        }
+                        .disabled(appState.isLoadingQuota)
+                    } header: {
+                        Text("Model Quotas & Limits")
+                    }
+
                     // Real Antigravity PC Settings (~/.gemini/antigravity-cli/settings.json)
                     Section {
                         Picker("Tool Permission Policy", selection: $agyDraft.toolPermission) {
@@ -106,6 +125,7 @@ struct SettingsView: View {
                         }
 
                         Toggle("Global Terminal Sandbox", isOn: $agyDraft.sandbox)
+                        Toggle("Use AI Credits on Overage", isOn: $agyDraft.useG1Credits)
                         Toggle("Desktop Notifications", isOn: $agyDraft.notifications)
                         Toggle("Disable Slash in Headless", isOn: $agyDraft.disableSlashCommands)
 

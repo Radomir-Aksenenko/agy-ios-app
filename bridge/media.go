@@ -199,8 +199,16 @@ func resolveSafeConvFile(baseDir, relPath string) (string, error) {
 }
 
 func (s *BridgeServer) serveConversationMediaFile(w http.ResponseWriter, r *http.Request, convID, relPath string, forceDownload bool) {
-	convDir := filepath.Join(s.opts.BrainDir, convID)
+	convDir := s.resolveConversationBrainDir(convID)
 	target, err := resolveSafeConvFile(convDir, relPath)
+	if err != nil || fileMissing(target) {
+		if linkedID := s.getLinkedCLIConversation(convID); linkedID != "" {
+			if alt, aerr := resolveSafeConvFile(s.resolveConversationBrainDir(linkedID), relPath); aerr == nil && !fileMissing(alt) {
+				target = alt
+				err = nil
+			}
+		}
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -240,6 +248,11 @@ type UploadResponse struct {
 	SizeBytes    int64  `json:"size_bytes"`
 	Kind         string `json:"kind"`
 	MimeType     string `json:"mime_type"`
+}
+
+func fileMissing(p string) bool {
+	_, err := os.Stat(p)
+	return os.IsNotExist(err)
 }
 
 func (s *BridgeServer) handleUploadToDir(w http.ResponseWriter, r *http.Request, destDir, relPrefix string) {

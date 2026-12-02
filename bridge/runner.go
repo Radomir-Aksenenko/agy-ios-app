@@ -151,12 +151,30 @@ func (s *BridgeServer) handleChatStream(w http.ResponseWriter, r *http.Request) 
 		promptText = b.String()
 	}
 
+	// Determine whether target conversation lives in agy CLI store or Desktop-only store.
+	desktopParentToLink := ""
+	targetCLIConvID := ""
+	if req.ConversationID != "" {
+		if s.conversationExistsInCLI(req.ConversationID) {
+			targetCLIConvID = req.ConversationID
+		} else if linked := s.getLinkedCLIConversation(req.ConversationID); linked != "" && s.conversationExistsInCLI(linked) {
+			desktopParentToLink = req.ConversationID
+			targetCLIConvID = linked
+		} else {
+			// Desktop-only conversation: seed a seamless CLI continuation in the same project/workspace with recent context.
+			desktopParentToLink = req.ConversationID
+			if ctxSummary := s.buildContinuationContext(req.ConversationID); ctxSummary != "" {
+				promptText = ctxSummary + "\n\n" + promptText
+			}
+		}
+	}
+
 	args := []string{"-p", promptText, "--output-format", "stream-json"}
 	customProjectID := ""
 	effectiveWorkspaces := append([]string(nil), req.WorkspacePaths...)
 
-	if req.ConversationID != "" {
-		args = append(args, "--conversation", req.ConversationID)
+	if targetCLIConvID != "" {
+		args = append(args, "--conversation", targetCLIConvID)
 	} else if req.ProjectID != "" && req.ProjectID != "outside-of-project" {
 		if strings.HasPrefix(req.ProjectID, "custom-") {
 			customProjectID = req.ProjectID
@@ -192,7 +210,8 @@ func (s *BridgeServer) handleChatStream(w http.ResponseWriter, r *http.Request) 
 	if req.Effort != "" && req.Effort != "default" {
 		args = append(args, "--effort", req.Effort)
 	}
-	if req.Mode != "" && req.Mode != "default" {
+	// Only pass --mode for explicitly supported CLI modes (auto triggers a warning on some accounts).
+	if req.Mode == "accept-edits" || req.Mode == "plan" {
 		args = append(args, "--mode", req.Mode)
 	}
 	if req.Sandbox {
@@ -467,36 +486,69 @@ func (s *BridgeServer) handleChatStream(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
+	if desktopParentToLink != "" && lastConvID != "" && lastConvID != desktopParentToLink {
+		s.setLinkedCLIConversation(desktopParentToLink, lastConvID)
+	}
 	if customProjectID != "" && lastConvID != "" {
 		cpID := customProjectID
 		_ = s.updateConversationOverride(lastConvID, ConversationOverride{Project: &cpID})
 	}
 
+	reportedConvID := lastConvID
+	if desktopParentToLink != "" {
+		reportedConvID = desktopParentToLink
+	}
 	writeSSE(SSEEvent{
 		Type:           "done",
 		RunID:          runID,
-		ConversationID: lastConvID,
+		ConversationID: reportedConvID,
 	})
+}
+
+// buildContinuationContext builds a compact recent-history summary when replying from mobile to a Desktop-only chat.
+func (s *BridgeServer) buildContinuationContext(desktopConvID string) string {
+	tr, err := s.readSingleBrainTranscript(desktopConvID, s.resolveConversationBrainDir(desktopConvID))
+	if err != nil || tr == nil || len(tr.Messages) == 0 {
+		return ""
+	}
+	start := len(tr.Messages) - 8
+	if start < 0 {
+		start = 0
+	}
+	var b strings.Builder
+	b.WriteString("<PRIOR_CONVERSATION_CONTEXT>\nContinuing desktop conversation ")
+	b.WriteString(desktopConvID)
+	b.WriteString(". Recent turns:\n")
+	for _, m := range tr.Messages[start:] {
+		b.WriteString(strings.ToUpper(m.Role))
+		b.WriteString(": ")
+		b.WriteString(truncateStr(strings.TrimSpace(m.Content), 500))
+		b.WriteByte('\n')
+	}
+	b.WriteString("</PRIOR_CONVERSATION_CONTEXT>")
+	return b.String()
 }
 
 // validateUploadedAttachmentPath only permits files inside the bridge's brain uploads folders.
 func (s *BridgeServer) validateUploadedAttachmentPath(raw string) (string, error) {
-	absBrain, err := filepath.Abs(s.opts.BrainDir)
-	if err != nil {
-		return "", err
+	// Allow attachments inside either Desktop brain or CLI brain directories.
+	for _, root := range []string{s.opts.BrainDir, s.cliBrainDir()} {
+		absBrain, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		absTarget, err := filepath.Abs(raw)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(absBrain, absTarget)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			if _, serr := os.Stat(absTarget); serr == nil {
+				return absTarget, nil
+			}
+		}
 	}
-	absTarget, err := filepath.Abs(raw)
-	if err != nil {
-		return "", err
-	}
-	rel, err := filepath.Rel(absBrain, absTarget)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		return "", fmt.Errorf("attachment outside brain directory")
-	}
-	if _, err := os.Stat(absTarget); err != nil {
-		return "", err
-	}
-	return absTarget, nil
+	return "", fmt.Errorf("attachment outside brain directory")
 }
 
 // handleWatchConversation tails transcript.jsonl mtime/size and notifies the iOS client when desktop Antigravity updates a chat.

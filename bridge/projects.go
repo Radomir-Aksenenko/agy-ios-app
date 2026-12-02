@@ -48,8 +48,9 @@ type ConversationOverride struct {
 }
 
 type BridgeLocalState struct {
-	CustomProjects map[string]CustomProject        `json:"custom_projects"`
-	Overrides      map[string]ConversationOverride `json:"overrides"`
+	CustomProjects        map[string]CustomProject        `json:"custom_projects"`
+	Overrides             map[string]ConversationOverride `json:"overrides"`
+	LinkedCLIConversations map[string]string              `json:"linked_cli_conversations"`
 }
 
 type WorkspaceSnapshot struct {
@@ -76,6 +77,56 @@ func (s *BridgeServer) antigravityRootDir() string {
 	return filepath.Dir(s.opts.BrainDir)
 }
 
+func (s *BridgeServer) cliRootDir() string {
+	// Companion Antigravity CLI data directory (~/.gemini/antigravity-cli)
+	return filepath.Join(filepath.Dir(s.antigravityRootDir()), "antigravity-cli")
+}
+
+func (s *BridgeServer) cliBrainDir() string {
+	return filepath.Join(s.cliRootDir(), "brain")
+}
+
+// resolveConversationBrainDir finds where a conversation's brain folder lives (Desktop or CLI).
+func (s *BridgeServer) resolveConversationBrainDir(convID string) string {
+	primary := filepath.Join(s.opts.BrainDir, convID)
+	if fi, err := os.Stat(primary); err == nil && fi.IsDir() {
+		return primary
+	}
+	cliDir := filepath.Join(s.cliBrainDir(), convID)
+	if fi, err := os.Stat(cliDir); err == nil && fi.IsDir() {
+		return cliDir
+	}
+	return primary
+}
+
+func (s *BridgeServer) conversationExistsInCLI(convID string) bool {
+	convDir := filepath.Join(s.cliRootDir(), "conversations")
+	for _, ext := range []string{".db", ".pb"} {
+		if _, err := os.Stat(filepath.Join(convDir, convID+ext)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *BridgeServer) getLinkedCLIConversation(desktopConvID string) string {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	st := s.loadLocalStateLocked()
+	return st.LinkedCLIConversations[desktopConvID]
+}
+
+func (s *BridgeServer) setLinkedCLIConversation(desktopConvID, cliConvID string) {
+	if desktopConvID == "" || cliConvID == "" || desktopConvID == cliConvID {
+		return
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	st := s.loadLocalStateLocked()
+	st.LinkedCLIConversations[desktopConvID] = cliConvID
+	_ = s.saveLocalStateLocked(st)
+}
+
 func (s *BridgeServer) bridgeStatePath() string {
 	if s.opts.StatePath != "" {
 		return s.opts.StatePath
@@ -91,8 +142,9 @@ func (s *BridgeServer) bridgeStatePath() string {
 
 func (s *BridgeServer) loadLocalStateLocked() BridgeLocalState {
 	st := BridgeLocalState{
-		CustomProjects: make(map[string]CustomProject),
-		Overrides:      make(map[string]ConversationOverride),
+		CustomProjects:         make(map[string]CustomProject),
+		Overrides:              make(map[string]ConversationOverride),
+		LinkedCLIConversations: make(map[string]string),
 	}
 	raw, err := os.ReadFile(s.bridgeStatePath())
 	if err != nil {
@@ -104,6 +156,9 @@ func (s *BridgeServer) loadLocalStateLocked() BridgeLocalState {
 	}
 	if st.Overrides == nil {
 		st.Overrides = make(map[string]ConversationOverride)
+	}
+	if st.LinkedCLIConversations == nil {
+		st.LinkedCLIConversations = make(map[string]string)
 	}
 	return st
 }
@@ -215,7 +270,6 @@ func fallbackProjectName(projectID string, workspaces []string) string {
 
 func (s *BridgeServer) loadWorkspaceSnapshot(includeArchived, includeSubagents bool) (*WorkspaceSnapshot, error) {
 	agyRoot := s.antigravityRootDir()
-	dbPath := filepath.Join(agyRoot, "conversation_summaries.db")
 	annotations := loadAnnotationsDir(agyRoot)
 
 	s.stateMu.RLock()
@@ -274,141 +328,170 @@ func (s *BridgeServer) loadWorkspaceSnapshot(includeArchived, includeSubagents b
 		}
 	}
 
-	convs := []ConversationSummary{}
+	var convs = []ConversationSummary{}
 	seenConv := make(map[string]bool)
+	// Hide CLI continuation chats that are seamlessly merged into their parent desktop conversation.
+	linkedTargets := make(map[string]bool)
+	for _, cliID := range localState.LinkedCLIConversations {
+		linkedTargets[cliID] = true
+	}
 
-	if _, err := os.Stat(dbPath); err == nil {
+	dbRoots := []struct {
+		rootDir  string
+		brainDir string
+	}{
+		{agyRoot, s.opts.BrainDir},
+	}
+	cliRoot := s.cliRootDir()
+	if cliRoot != agyRoot {
+		if _, err := os.Stat(filepath.Join(cliRoot, "conversation_summaries.db")); err == nil {
+			dbRoots = append(dbRoots, struct {
+				rootDir  string
+				brainDir string
+			}{cliRoot, s.cliBrainDir()})
+		}
+	}
+
+	for _, store := range dbRoots {
+		dbPath := filepath.Join(store.rootDir, "conversation_summaries.db")
+		if _, err := os.Stat(dbPath); err != nil {
+			continue
+		}
 		dsn := "file:" + filepath.ToSlash(dbPath) + "?mode=ro&_pragma=busy_timeout(2000)"
 		db, err := sql.Open("sqlite", dsn)
-		if err == nil {
-			defer db.Close()
-
-			// Map conversation_id -> human-readable project name from FTS index
-			ftsProjectNames := make(map[string]string)
-			if rows, qerr := db.Query(`SELECT conversation_id, MAX(project) FROM conversations_fts WHERE project != '' GROUP BY conversation_id`); qerr == nil {
-				for rows.Next() {
-					var cid, pname string
-					if rows.Scan(&cid, &pname) == nil && pname != "" {
-						ftsProjectNames[cid] = pname
-					}
-				}
-				rows.Close()
-			}
-
-			rows, qerr := db.Query(`
-				SELECT conversation_id, title, preview, step_count, last_modified_time,
-				       workspace_uris, status, project_id, parent_conversation_id,
-				       nesting_depth, not_fully_idle, group_id
-				FROM conversation_summaries
-				ORDER BY last_modified_time DESC
-			`)
-			if qerr == nil {
-				defer rows.Close()
-				for rows.Next() {
-					var (
-						id, title, preview, modRaw, wsRaw, status, projID, parentID, groupID string
-						stepCount, nestingDepth                                              int
-						notIdle                                                              bool
-					)
-					if err := rows.Scan(&id, &title, &preview, &stepCount, &modRaw, &wsRaw, &status, &projID, &parentID, &nestingDepth, &notIdle, &groupID); err != nil {
-						continue
-					}
-					seenConv[id] = true
-
-					isSubagent := nestingDepth > 0 || parentID != ""
-					if isSubagent && !includeSubagents {
-						continue
-					}
-
-					ann := annotations[id]
-					ov := localState.Overrides[id]
-
-					resolvedTitle := strings.TrimSpace(title)
-					if ann.Title != "" {
-						resolvedTitle = ann.Title
-					}
-					if ov.Title != nil && strings.TrimSpace(*ov.Title) != "" {
-						resolvedTitle = strings.TrimSpace(*ov.Title)
-					}
-					if resolvedTitle == "" {
-						resolvedTitle = "Untitled Conversation"
-					}
-
-					archived := ann.Archived
-					if ov.Archived != nil {
-						archived = *ov.Archived
-					}
-					pinned := ann.Pinned
-					if ov.Pinned != nil {
-						pinned = *ov.Pinned
-					}
-					if ov.Project != nil && *ov.Project != "" {
-						projID = *ov.Project
-					}
-					if projID == "" {
-						projID = "outside-of-project"
-					}
-
-					workspaces := decodeWorkspaceURIs(wsRaw)
-					projName := ftsProjectNames[id]
-					acc := ensureProject(projID, projName, workspaces, false, "")
-
-					modNorm := normalizeTimestamp(modRaw)
-					if modNorm > acc.summary.LastModifiedAt {
-						acc.summary.LastModifiedAt = modNorm
-					}
-
-					if archived {
-						acc.summary.ArchivedCount++
-						if !includeArchived {
-							continue
-						}
-					} else {
-						acc.summary.ConversationCount++
-					}
-
-					running := notIdle || strings.Contains(strings.ToUpper(status), "RUNNING") || s.isRunActiveForConversation(id)
-					if running {
-						acc.summary.RunningCount++
-					}
-
-					brainDir := filepath.Join(s.opts.BrainDir, id)
-					hasBrain := false
-					mediaCount := 0
-					if fi, serr := os.Stat(brainDir); serr == nil && fi.IsDir() {
-						hasBrain = true
-						mediaCount = countConversationMedia(brainDir)
-						acc.summary.MediaCount += mediaCount
-					}
-
-					convStatus := "idle"
-					if running {
-						convStatus = "running"
-					}
-
-					convs = append(convs, ConversationSummary{
-						ID:                   id,
-						Title:                resolvedTitle,
-						Preview:              truncateStr(strings.TrimSpace(preview), 140),
-						SizeLabel:            fmt.Sprintf("%d steps", stepCount),
-						ModifiedAt:           formatDisplayTime(modNorm),
-						ModifiedISO:          modNorm,
-						Status:               convStatus,
-						MediaCount:           mediaCount,
-						HasBrain:             hasBrain,
-						ProjectID:            projID,
-						ProjectName:          acc.summary.Name,
-						WorkspacePaths:       workspaces,
-						ParentConversationID: parentID,
-						IsSubagent:           isSubagent,
-						Archived:             archived,
-						Pinned:               pinned,
-						Starred:              ann.Starred,
-						GroupID:              groupID,
-					})
-				}
-			}
+		if err != nil {
+			continue
 		}
+
+		// Map conversation_id -> human-readable project name from FTS index
+		ftsProjectNames := make(map[string]string)
+		if rows, qerr := db.Query(`SELECT conversation_id, MAX(project) FROM conversations_fts WHERE project != '' GROUP BY conversation_id`); qerr == nil {
+			for rows.Next() {
+				var cid, pname string
+				if rows.Scan(&cid, &pname) == nil && pname != "" {
+					ftsProjectNames[cid] = pname
+				}
+			}
+			rows.Close()
+		}
+
+		rows, qerr := db.Query(`
+			SELECT conversation_id, title, preview, step_count, last_modified_time,
+			       workspace_uris, status, project_id, parent_conversation_id,
+			       nesting_depth, not_fully_idle, group_id
+			FROM conversation_summaries
+			ORDER BY last_modified_time DESC
+		`)
+		if qerr == nil {
+			for rows.Next() {
+				var (
+					id, title, preview, modRaw, wsRaw, status, projID, parentID, groupID string
+					stepCount, nestingDepth                                              int
+					notIdle                                                              bool
+				)
+				if err := rows.Scan(&id, &title, &preview, &stepCount, &modRaw, &wsRaw, &status, &projID, &parentID, &nestingDepth, &notIdle, &groupID); err != nil {
+					continue
+				}
+				if seenConv[id] || linkedTargets[id] {
+					continue
+				}
+				seenConv[id] = true
+
+				isSubagent := nestingDepth > 0 || parentID != ""
+				if isSubagent && !includeSubagents {
+					continue
+				}
+
+				ann := annotations[id]
+				ov := localState.Overrides[id]
+
+				resolvedTitle := strings.TrimSpace(title)
+				if ann.Title != "" {
+					resolvedTitle = ann.Title
+				}
+				if ov.Title != nil && strings.TrimSpace(*ov.Title) != "" {
+					resolvedTitle = strings.TrimSpace(*ov.Title)
+				}
+				if resolvedTitle == "" {
+					resolvedTitle = "Untitled Conversation"
+				}
+
+				archived := ann.Archived
+				if ov.Archived != nil {
+					archived = *ov.Archived
+				}
+				pinned := ann.Pinned
+				if ov.Pinned != nil {
+					pinned = *ov.Pinned
+				}
+				if ov.Project != nil && *ov.Project != "" {
+					projID = *ov.Project
+				}
+				if projID == "" {
+					projID = "outside-of-project"
+				}
+
+				workspaces := decodeWorkspaceURIs(wsRaw)
+				projName := ftsProjectNames[id]
+				acc := ensureProject(projID, projName, workspaces, false, "")
+
+				modNorm := normalizeTimestamp(modRaw)
+				if modNorm > acc.summary.LastModifiedAt {
+					acc.summary.LastModifiedAt = modNorm
+				}
+
+				if archived {
+					acc.summary.ArchivedCount++
+					if !includeArchived {
+						continue
+					}
+				} else {
+					acc.summary.ConversationCount++
+				}
+
+				running := notIdle || strings.Contains(strings.ToUpper(status), "RUNNING") || s.isRunActiveForConversation(id)
+				if running {
+					acc.summary.RunningCount++
+				}
+
+				brainDir := filepath.Join(store.brainDir, id)
+				hasBrain := false
+				mediaCount := 0
+				if fi, serr := os.Stat(brainDir); serr == nil && fi.IsDir() {
+					hasBrain = true
+					mediaCount = countConversationMedia(brainDir)
+					acc.summary.MediaCount += mediaCount
+				}
+
+				convStatus := "idle"
+				if running {
+					convStatus = "running"
+				}
+
+				convs = append(convs, ConversationSummary{
+					ID:                   id,
+					Title:                resolvedTitle,
+					Preview:              truncateStr(strings.TrimSpace(preview), 140),
+					SizeLabel:            fmt.Sprintf("%d steps", stepCount),
+					ModifiedAt:           formatDisplayTime(modNorm),
+					ModifiedISO:          modNorm,
+					Status:               convStatus,
+					MediaCount:           mediaCount,
+					HasBrain:             hasBrain,
+					ProjectID:            projID,
+					ProjectName:          acc.summary.Name,
+					WorkspacePaths:       workspaces,
+					ParentConversationID: parentID,
+					IsSubagent:           isSubagent,
+					Archived:             archived,
+					Pinned:               pinned,
+					Starred:              ann.Starred,
+					GroupID:              groupID,
+				})
+			}
+			rows.Close()
+		}
+		db.Close()
 	}
 
 	// Also merge any brain-only conversations (e.g., created in unit tests or before SQLite flush).

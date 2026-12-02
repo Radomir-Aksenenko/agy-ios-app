@@ -156,6 +156,13 @@ final class AgyAPIClient: Sendable {
         return try decodeResponse(data, resp, as: ModelsResponse.self).models
     }
 
+    func fetchQuota(forceRefresh: Bool = false) async throws -> QuotaResponse {
+        let items = forceRefresh ? [URLQueryItem(name: "refresh", value: "1")] : []
+        let req = try makeRequest(path: "/api/v1/quota", queryItems: items, contentType: nil)
+        let (data, resp) = try await session.data(for: req)
+        return try decodeResponse(data, resp, as: QuotaResponse.self)
+    }
+
     func fetchAntigravitySettings() async throws -> AntigravitySettings {
         let req = try makeRequest(path: "/api/v1/settings", contentType: nil)
         let (data, resp) = try await session.data(for: req)

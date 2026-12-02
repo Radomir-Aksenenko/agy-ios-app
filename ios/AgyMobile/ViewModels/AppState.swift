@@ -38,6 +38,8 @@ final class AppState: ObservableObject {
     @Published var projects: [ProjectSummary] = []
     @Published var customizations: CustomizationsResponse?
     @Published var agySettings: AntigravitySettings?
+    @Published var quotaResponse: QuotaResponse?
+    @Published var isLoadingQuota: Bool = false
     @Published var pinnedConversationIDs: Set<String> = []
     @Published var appearance: AppAppearance = .system
     @Published var showPairingSheet: Bool = false
@@ -214,12 +216,25 @@ final class AppState: ObservableObject {
         guard let client = apiClient else { return }
         async let fetchedSettings = try? client.fetchAntigravitySettings()
         async let fetchedCustom = try? client.fetchCustomizations()
+        async let fetchedQuota = try? client.fetchQuota(forceRefresh: false)
         if let s = await fetchedSettings {
             agySettings = s
         }
         if let c = await fetchedCustom {
             customizations = c
         }
+        if let q = await fetchedQuota {
+            quotaResponse = q
+        }
+    }
+
+    func refreshQuota(force: Bool = true) async {
+        guard let client = apiClient else { return }
+        isLoadingQuota = true
+        if let q = try? await client.fetchQuota(forceRefresh: force) {
+            quotaResponse = q
+        }
+        isLoadingQuota = false
     }
 
     func launchChat(draft: NewChatDraft) {
