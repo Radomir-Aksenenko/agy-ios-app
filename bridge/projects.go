@@ -596,6 +596,25 @@ func (s *BridgeServer) updateConversationOverride(convID string, patch Conversat
 	return s.saveLocalStateLocked(st)
 }
 
+func (s *BridgeServer) isConversationRunningInDB(convID string) bool {
+	dbPath := filepath.Join(s.antigravityRootDir(), "conversation_summaries.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return false
+	}
+	dsn := "file:" + filepath.ToSlash(dbPath) + "?mode=ro&_pragma=busy_timeout(1000)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return false
+	}
+	defer db.Close()
+	var notIdle bool
+	var status string
+	if err := db.QueryRow(`SELECT not_fully_idle, status FROM conversation_summaries WHERE conversation_id = ?`, convID).Scan(&notIdle, &status); err != nil {
+		return false
+	}
+	return notIdle || strings.Contains(strings.ToUpper(status), "RUNNING")
+}
+
 func normalizeTimestamp(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {

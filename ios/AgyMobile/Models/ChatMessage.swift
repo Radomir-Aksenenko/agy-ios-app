@@ -66,11 +66,15 @@ struct TranscriptResponse: Codable, Sendable {
     let media: [MediaItem]
     let totalSteps: Int
     let updatedAt: String?
+    let isRunning: Bool?
+    let workingStatus: String?
 
     enum CodingKeys: String, CodingKey {
         case title, messages, media
         case conversationID = "conversation_id"
         case totalSteps = "total_steps"
         case updatedAt = "updated_at"
+        case isRunning = "is_running"
+        case workingStatus = "working_status"
     }
 }

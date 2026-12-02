@@ -10,9 +10,15 @@ struct ToolCallsDisclosureView: View {
 
     private var summaryLabel: String {
         if activeCount > 0, let running = toolCalls.last(where: \.isRunning) {
-            return "Running \(running.name)..."
+            if let s = running.summary, !s.isEmpty {
+                return "Working · \(running.name): \(s)"
+            }
+            return "Working · Running \(running.name)..."
         }
-        let names = Array(Set(toolCalls.map(\.name))).prefix(3).joined(separator: ", ")
+        let orderedUnique = toolCalls.reduce(into: [String]()) { acc, item in
+            if !acc.contains(item.name) { acc.append(item.name) }
+        }
+        let names = orderedUnique.prefix(3).joined(separator: ", ")
         let countStr = toolCalls.count == 1 ? "1 tool" : "\(toolCalls.count) tools"
         return names.isEmpty ? countStr : "\(countStr) · \(names)"
     }

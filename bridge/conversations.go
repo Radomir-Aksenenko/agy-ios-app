@@ -122,6 +122,8 @@ type TranscriptResponse struct {
 	Media          []MediaItem   `json:"media"`
 	TotalSteps     int           `json:"total_steps"`
 	UpdatedAt      string        `json:"updated_at,omitempty"`
+	IsRunning      bool          `json:"is_running"`
+	WorkingStatus  string        `json:"working_status,omitempty"`
 }
 
 func isValidConversationID(id string) bool {
@@ -381,6 +383,10 @@ func (s *BridgeServer) readTranscript(convID string) (*TranscriptResponse, error
 		pendingToolIdx = 0
 	}
 
+	var lastFocus string
+	var lastPendingToolName string
+	lastStepWasUser := false
+
 	for _, e := range entries {
 		switch {
 		case e.Type == "USER_INPUT" || e.Source == "USER_EXPLICIT":
@@ -393,6 +399,9 @@ func (s *BridgeServer) readTranscript(convID string) (*TranscriptResponse, error
 				continue
 			}
 			flushAssistant()
+			lastFocus = ""
+			lastPendingToolName = ""
+			lastStepWasUser = true
 			matchedMedia := matchMentionedMedia(rawContent, media)
 			if displayContent == "" && len(matchedMedia) == 0 {
 				continue
@@ -418,6 +427,7 @@ func (s *BridgeServer) readTranscript(convID string) (*TranscriptResponse, error
 			})
 
 		case e.Type == "PLANNER_RESPONSE":
+			lastStepWasUser = false
 			if pendingAssistant == nil {
 				pendingAssistant = &ChatMessage{
 					ID:        fmt.Sprintf("%s-step-%d", convID, e.StepIndex),
@@ -447,13 +457,18 @@ func (s *BridgeServer) readTranscript(convID string) (*TranscriptResponse, error
 			}
 			for i, tc := range e.ToolCalls {
 				argsStr := compactJSON(tc.Args, 600)
+				summary := summarizeToolArgs(tc.Name, tc.Args)
+				if tc.Name == "update_focus" && summary != "" {
+					lastFocus = summary
+				}
 				pendingAssistant.ToolCalls = append(pendingAssistant.ToolCalls, ToolCallRecord{
 					ID:       fmt.Sprintf("tc-%d-%d", e.StepIndex, i),
 					Name:     tc.Name,
-					Summary:  summarizeToolArgs(tc.Name, tc.Args),
+					Summary:  summary,
 					ArgsJSON: argsStr,
-					Status:   "done",
+					Status:   "running",
 				})
+				lastPendingToolName = tc.Name
 			}
 			if e.InputTokens > 0 || e.OutputTokens > 0 {
 				if pendingAssistant.Usage == nil {
@@ -466,6 +481,7 @@ func (s *BridgeServer) readTranscript(convID string) (*TranscriptResponse, error
 			}
 
 		case e.Type == "GENERIC" && pendingAssistant != nil:
+			lastStepWasUser = false
 			// Attach tool output to the next unpopulated tool call in order.
 			if pendingToolIdx < len(pendingAssistant.ToolCalls) {
 				out := truncateStr(strings.TrimSpace(e.Content), 1800)
@@ -473,14 +489,47 @@ func (s *BridgeServer) readTranscript(convID string) (*TranscriptResponse, error
 				if e.Status == "ERROR" || e.Error != "" {
 					pendingAssistant.ToolCalls[pendingToolIdx].Status = "error"
 					pendingAssistant.ToolCalls[pendingToolIdx].Error = truncateStr(e.Error, 400)
+				} else {
+					pendingAssistant.ToolCalls[pendingToolIdx].Status = "done"
 				}
 				pendingToolIdx++
+			}
+		}
+	}
+
+	// Determine whether this conversation is actively running right now (either via bridge or desktop app).
+	hasUnfinishedTools := pendingAssistant != nil && pendingToolIdx < len(pendingAssistant.ToolCalls)
+	dbRunning := s.isConversationRunningInDB(convID)
+	bridgeRunning := s.isRunActiveForConversation(convID)
+
+	recentActivity := false
+	if fi, serr := os.Stat(tp); serr == nil && time.Since(fi.ModTime()) < 90*time.Second {
+		recentActivity = true
+	}
+	isRunning := bridgeRunning || dbRunning || (recentActivity && (hasUnfinishedTools || lastStepWasUser))
+
+	// If conversation is idle, mark any historical unmatched tool calls as done so old chats don't spin forever.
+	if !isRunning && pendingAssistant != nil {
+		for i := range pendingAssistant.ToolCalls {
+			if pendingAssistant.ToolCalls[i].Status == "running" {
+				pendingAssistant.ToolCalls[i].Status = "done"
 			}
 		}
 	}
 	flushAssistant()
 
 	resp.Messages = messages
+	resp.IsRunning = isRunning
+	if isRunning {
+		switch {
+		case hasUnfinishedTools && lastPendingToolName != "":
+			resp.WorkingStatus = fmt.Sprintf("Running %s...", lastPendingToolName)
+		case lastFocus != "":
+			resp.WorkingStatus = lastFocus
+		default:
+			resp.WorkingStatus = "Working..."
+		}
+	}
 	return resp, nil
 }
 

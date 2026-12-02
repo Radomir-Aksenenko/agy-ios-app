@@ -9,6 +9,9 @@ final class ChatViewModel: ObservableObject {
     @Published var subagents: [ConversationSummary] = []
     @Published var isLoading: Bool = false
     @Published var isStreaming: Bool = false
+    @Published var isRemoteRunning: Bool = false
+    @Published var workingStatus: String = ""
+    @Published var workingStartedAt: Date?
     @Published var isUploading: Bool = false
     @Published var activeRunID: String?
     @Published var pendingAttachments: [UploadResponse] = []
@@ -29,6 +32,15 @@ final class ChatViewModel: ObservableObject {
 
     private var streamTask: Task<Void, Never>?
     private var watchTask: Task<Void, Never>?
+    private var pollTask: Task<Void, Never>?
+
+    var isWorking: Bool {
+        isStreaming || isRemoteRunning
+    }
+
+    var activeToolCount: Int {
+        messages.last?.toolCalls?.count ?? 0
+    }
 
     init(conversation: ConversationSummary?, project: ProjectSummary? = nil, profile: ServerProfile?) {
         self.conversationID = conversation?.id
@@ -50,6 +62,7 @@ final class ChatViewModel: ObservableObject {
     deinit {
         streamTask?.cancel()
         watchTask?.cancel()
+        pollTask?.cancel()
     }
 
     var isOrchestratorModel: Bool {
@@ -76,6 +89,17 @@ final class ChatViewModel: ObservableObject {
             let tr = try await client.fetchTranscript(conversationID: convID)
             messages = tr.messages
             media = tr.media
+            let remoteActive = tr.isRunning == true
+            isRemoteRunning = remoteActive
+            if !isStreaming {
+                if remoteActive {
+                    workingStatus = (tr.workingStatus?.isEmpty == false) ? tr.workingStatus! : "Working..."
+                    if workingStartedAt == nil { workingStartedAt = Date() }
+                } else {
+                    workingStatus = ""
+                    workingStartedAt = nil
+                }
+            }
             if let t = tr.title, !t.isEmpty, title == "New Chat" || title == "Untitled Conversation" {
                 title = t
             }
@@ -90,6 +114,7 @@ final class ChatViewModel: ObservableObject {
 
     func startWatching(client: AgyAPIClient?) {
         watchTask?.cancel()
+        pollTask?.cancel()
         guard let client, let convID = conversationID else { return }
         watchTask = Task { [weak self] in
             for await _ in client.watchConversation(conversationID: convID) {
@@ -99,11 +124,23 @@ final class ChatViewModel: ObservableObject {
                 }
             }
         }
+        // Lightweight fallback poll while active so tool updates appear smoothly even if a proxy buffers SSE.
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                guard let self, !Task.isCancelled else { break }
+                if self.isRemoteRunning && !self.isStreaming {
+                    await self.load(client: client)
+                }
+            }
+        }
     }
 
     func stopWatching() {
         watchTask?.cancel()
         watchTask = nil
+        pollTask?.cancel()
+        pollTask = nil
     }
 
     func uploadAttachment(data: Data, filename: String, mimeType: String, client: AgyAPIClient?) async {
@@ -191,6 +228,8 @@ final class ChatViewModel: ObservableObject {
         )
         messages.append(assistantMsg)
         isStreaming = true
+        workingStatus = "Working..."
+        workingStartedAt = Date()
 
         let payload = ChatStreamPayload(
             conversationID: conversationID,
@@ -233,6 +272,8 @@ final class ChatViewModel: ObservableObject {
             }
             self.isStreaming = false
             self.activeRunID = nil
+            self.workingStatus = ""
+            self.workingStartedAt = nil
 
             if self.conversationID != nil {
                 await self.load(client: client)
@@ -252,13 +293,27 @@ final class ChatViewModel: ObservableObject {
         guard let idx = messages.firstIndex(where: { $0.id == assistantID }) else { return }
 
         switch ev.type {
+        case "run_started", "init":
+            workingStatus = "Working..."
+
+        case "status":
+            if let st = ev.status, !st.isEmpty {
+                workingStatus = st
+            }
+
         case "delta":
+            workingStatus = "Responding..."
             if let delta = ev.textDelta, !delta.isEmpty {
                 messages[idx].content += delta
             }
 
         case "tool":
             if let tool = ev.tool {
+                if tool.isRunning {
+                    workingStatus = tool.summary?.isEmpty == false ? "\(tool.name): \(tool.summary!)" : "Running \(tool.name)..."
+                } else {
+                    workingStatus = "Working..."
+                }
                 var calls = messages[idx].toolCalls ?? []
                 if let existing = calls.firstIndex(where: { $0.id == tool.id }) {
                     calls[existing] = tool
@@ -279,6 +334,8 @@ final class ChatViewModel: ObservableObject {
                 errorMessage = err
             }
             messages[idx].isStreaming = false
+            workingStatus = ""
+            workingStartedAt = nil
             AgyTheme.hapticSuccess()
 
         case "error":
@@ -286,9 +343,13 @@ final class ChatViewModel: ObservableObject {
                 errorMessage = err
             }
             messages[idx].isStreaming = false
+            workingStatus = ""
+            workingStartedAt = nil
 
         case "done":
             messages[idx].isStreaming = false
+            workingStatus = ""
+            workingStartedAt = nil
 
         default:
             break
@@ -301,6 +362,8 @@ final class ChatViewModel: ObservableObject {
         streamTask = nil
         isStreaming = false
         activeRunID = nil
+        workingStatus = ""
+        workingStartedAt = nil
         AgyTheme.hapticLight()
 
         if let idx = messages.lastIndex(where: { $0.isStreaming == true }) {

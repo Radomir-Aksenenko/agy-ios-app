@@ -103,10 +103,26 @@ struct ChatView: View {
                     }
                 }
                 .onChange(of: viewModel.messages.last?.content.count) { _, _ in
-                    if viewModel.isStreaming {
+                    if viewModel.isWorking {
                         proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
                     }
                 }
+                .onChange(of: viewModel.messages.last?.toolCalls?.count) { _, _ in
+                    if viewModel.isWorking {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                        }
+                    }
+                }
+            }
+
+            if viewModel.isWorking {
+                WorkingStatusBar(
+                    statusText: viewModel.workingStatus.isEmpty ? "Working..." : viewModel.workingStatus,
+                    startedAt: viewModel.workingStartedAt,
+                    toolCount: viewModel.activeToolCount
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
             ChatComposerView(
@@ -227,5 +243,50 @@ struct ChatView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.top, 90)
+    }
+}
+
+private struct WorkingStatusBar: View {
+    let statusText: String
+    let startedAt: Date?
+    let toolCount: Int
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(AgyTheme.accent)
+
+            Text(statusText)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            Spacer()
+
+            if toolCount > 0 {
+                Text(toolCount == 1 ? "1 tool" : "\(toolCount) tools")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(AgyTheme.accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(AgyTheme.accentSoft, in: Capsule())
+            }
+
+            if let startedAt {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let secs = max(0, Int(context.date.timeIntervalSince(startedAt)))
+                    Text(String(format: "%d:%02d", secs / 60, secs % 60))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(AgyTheme.bgSecondary)
+        .overlay(alignment: .top) {
+            Divider()
+        }
     }
 }

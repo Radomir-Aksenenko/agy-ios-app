@@ -386,6 +386,7 @@ func (s *BridgeServer) handleChatStream(w http.ResponseWriter, r *http.Request) 
 					RunID:          runID,
 					ConversationID: lastConvID,
 					StepIndex:      su.StepIndex,
+					Status:         fmt.Sprintf("Running %s...", tName),
 					Tool: &ToolCallRecord{
 						ID:       fmt.Sprintf("live-%d", su.StepIndex),
 						Name:     tName,
@@ -395,6 +396,18 @@ func (s *BridgeServer) handleChatStream(w http.ResponseWriter, r *http.Request) 
 						Error:    errMsg,
 						Status:   status,
 					},
+				})
+			} else if su.State == "ACTIVE" && su.TextDelta == "" {
+				statusMsg := "Working..."
+				if su.StepType == "agent_response" {
+					statusMsg = "Thinking..."
+				}
+				writeSSE(SSEEvent{
+					Type:           "status",
+					RunID:          runID,
+					ConversationID: lastConvID,
+					StepIndex:      su.StepIndex,
+					Status:         statusMsg,
 				})
 			}
 
@@ -499,17 +512,21 @@ func (s *BridgeServer) handleWatchConversation(w http.ResponseWriter, r *http.Re
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
+	// Flush immediately so proxies/Cloudflare and iOS URLSession.bytes don't stall waiting for the first byte.
+	_, _ = fmt.Fprint(w, "data: {\"type\":\"connected\"}\n\n")
+	flusher.Flush()
 
 	tp := filepath.Join(s.opts.BrainDir, convID, ".system_generated", "logs", "transcript.jsonl")
 	var lastSize int64 = -1
 	var lastMod time.Time
+	lastRunning := s.isConversationRunningInDB(convID) || s.isRunActiveForConversation(convID)
 
 	if fi, err := os.Stat(tp); err == nil {
 		lastSize = fi.Size()
 		lastMod = fi.ModTime()
 	}
 
-	ticker := time.NewTicker(1200 * time.Millisecond)
+	ticker := time.NewTicker(600 * time.Millisecond)
 	defer ticker.Stop()
 	hb := time.NewTicker(15 * time.Second)
 	defer hb.Stop()
@@ -522,16 +539,24 @@ func (s *BridgeServer) handleWatchConversation(w http.ResponseWriter, r *http.Re
 			_, _ = fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		case <-ticker.C:
-			fi, err := os.Stat(tp)
-			if err != nil {
-				continue
+			changed := false
+			if fi, err := os.Stat(tp); err == nil {
+				if fi.Size() != lastSize || !fi.ModTime().Equal(lastMod) {
+					lastSize = fi.Size()
+					lastMod = fi.ModTime()
+					changed = true
+				}
 			}
-			if fi.Size() != lastSize || !fi.ModTime().Equal(lastMod) {
-				lastSize = fi.Size()
-				lastMod = fi.ModTime()
+			nowRunning := s.isConversationRunningInDB(convID) || s.isRunActiveForConversation(convID)
+			if nowRunning != lastRunning {
+				lastRunning = nowRunning
+				changed = true
+			}
+			if changed {
 				payload, _ := json.Marshal(map[string]any{
 					"type":            "transcript_updated",
 					"conversation_id": convID,
+					"is_running":      nowRunning,
 					"updated_at":      lastMod.UTC().Format(time.RFC3339),
 				})
 				_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
