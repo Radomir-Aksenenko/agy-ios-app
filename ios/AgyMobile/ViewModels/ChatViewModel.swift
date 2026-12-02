@@ -57,13 +57,15 @@ final class ChatViewModel: ObservableObject {
     }
 
     var totalTokenUsage: (input: Int, output: Int, cache: Int) {
-        messages.reduce((0, 0, 0)) { acc, msg in
-            (
-                acc.0 + (msg.usage?.inputTokens ?? 0),
-                acc.1 + (msg.usage?.outputTokens ?? 0),
-                acc.2 + (msg.usage?.cacheReadTokens ?? 0)
-            )
+        var input = 0
+        var output = 0
+        var cache = 0
+        for msg in messages {
+            input += msg.usage?.inputTokens ?? 0
+            output += msg.usage?.outputTokens ?? 0
+            cache += msg.usage?.cacheReadTokens ?? 0
         }
+        return (input, output, cache)
     }
 
     func load(client: AgyAPIClient?) async {
