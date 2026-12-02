@@ -20,13 +20,24 @@ var (
 )
 
 type ConversationSummary struct {
-	ID         string `json:"id"`
-	Title      string `json:"title"`
-	SizeLabel  string `json:"size_label"`
-	ModifiedAt string `json:"modified_at"`
-	Status     string `json:"status"`
-	MediaCount int    `json:"media_count"`
-	HasBrain   bool   `json:"has_brain"`
+	ID                   string   `json:"id"`
+	Title                string   `json:"title"`
+	Preview              string   `json:"preview,omitempty"`
+	SizeLabel            string   `json:"size_label"`
+	ModifiedAt           string   `json:"modified_at"`
+	ModifiedISO          string   `json:"modified_iso,omitempty"`
+	Status               string   `json:"status"`
+	MediaCount           int      `json:"media_count"`
+	HasBrain             bool     `json:"has_brain"`
+	ProjectID            string   `json:"project_id"`
+	ProjectName          string   `json:"project_name"`
+	WorkspacePaths       []string `json:"workspace_paths,omitempty"`
+	ParentConversationID string   `json:"parent_conversation_id,omitempty"`
+	IsSubagent           bool     `json:"is_subagent,omitempty"`
+	Archived             bool     `json:"archived,omitempty"`
+	Pinned               bool     `json:"pinned,omitempty"`
+	Starred              bool     `json:"starred,omitempty"`
+	GroupID              string   `json:"group_id,omitempty"`
 }
 
 type ModelInfo struct {

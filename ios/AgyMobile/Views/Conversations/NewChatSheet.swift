@@ -2,6 +2,7 @@ import SwiftUI
 
 struct NewChatDraft: Identifiable, Hashable {
     let id = UUID()
+    let project: ProjectSummary?
     let prompt: String
     let model: String
     let effort: String
@@ -12,6 +13,8 @@ struct NewChatSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var appState: AppState
 
+    let projects: [ProjectSummary]
+    @State private var selectedProjectID: String
     @State private var prompt = ""
     @State private var model: String
     @State private var effort: String
@@ -19,27 +22,53 @@ struct NewChatSheet: View {
 
     let onStart: (NewChatDraft) -> Void
 
-    private let efforts = ["low", "medium", "high", "xhigh", "max"]
+    private let efforts = ["", "low", "medium", "high", "xhigh", "max"]
 
-    init(profile: ServerProfile?, onStart: @escaping (NewChatDraft) -> Void) {
+    init(
+        projects: [ProjectSummary],
+        preselectedProject: ProjectSummary? = nil,
+        profile: ServerProfile?,
+        onStart: @escaping (NewChatDraft) -> Void
+    ) {
+        self.projects = projects
+        _selectedProjectID = State(initialValue: preselectedProject?.id ?? "")
         _model = State(initialValue: profile?.defaultModel ?? "")
-        _effort = State(initialValue: profile?.defaultEffort ?? "high")
-        _cwd = State(initialValue: profile?.defaultCwd ?? "")
+        _effort = State(initialValue: profile?.defaultEffort ?? "")
+        _cwd = State(initialValue: preselectedProject?.primaryWorkspace ?? profile?.defaultCwd ?? "")
         self.onStart = onStart
+    }
+
+    private var selectedProject: ProjectSummary? {
+        projects.first(where: { $0.id == selectedProjectID })
     }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Prompt") {
+                Section("Project Category") {
+                    Picker("Project", selection: $selectedProjectID) {
+                        Text("General / No Project").tag("")
+                        ForEach(projects) { proj in
+                            Text(proj.name).tag(proj.id)
+                        }
+                    }
+                    .onChange(of: selectedProjectID) { _, newID in
+                        if let proj = projects.first(where: { $0.id == newID }),
+                           let primary = proj.primaryWorkspace {
+                            cwd = primary
+                        }
+                    }
+                }
+
+                Section("Prompt (optional)") {
                     TextField("What would you like Antigravity to do?", text: $prompt, axis: .vertical)
                         .lineLimit(3...8)
                 }
 
-                Section("Configuration") {
+                Section("Model & Workspace") {
                     if !appState.models.isEmpty {
                         Picker("Model", selection: $model) {
-                            Text("Default").tag("")
+                            Text("CLI Default").tag("")
                             ForEach(appState.models) { m in
                                 Text(m.name).tag(m.id)
                             }
@@ -48,17 +77,17 @@ struct NewChatSheet: View {
 
                     Picker("Reasoning Effort", selection: $effort) {
                         ForEach(efforts, id: \.self) { e in
-                            Text(e.capitalized).tag(e)
+                            Text(e.isEmpty ? "CLI Default" : e.capitalized).tag(e)
                         }
                     }
 
-                    TextField("Workspace Directory (optional)", text: $cwd)
+                    TextField("Workspace Directory", text: $cwd)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.callout.monospaced())
                 }
             }
-            .navigationTitle("New Chat")
+            .navigationTitle(selectedProject.map { "New Chat · \($0.name)" } ?? "New Chat")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -67,6 +96,7 @@ struct NewChatSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Start") {
                         let draft = NewChatDraft(
+                            project: selectedProject,
                             prompt: prompt.trimmingCharacters(in: .whitespacesAndNewlines),
                             model: model,
                             effort: effort,

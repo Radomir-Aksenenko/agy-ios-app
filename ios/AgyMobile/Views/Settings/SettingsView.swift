@@ -6,7 +6,7 @@ struct SettingsView: View {
     @State private var cacheSizeBytes: Int64 = 0
     @State private var defaultCwdDraft = ""
 
-    private let efforts = ["low", "medium", "high", "xhigh", "max"]
+    private let efforts = ["", "low", "medium", "high", "xhigh", "max"]
     private let modes = ["auto", "accept-edits", "plan"]
 
     var body: some View {
@@ -83,7 +83,7 @@ struct SettingsView: View {
                             set: { val in appState.updateActiveProfile { $0.defaultEffort = val } }
                         )) {
                             ForEach(efforts, id: \.self) { e in
-                                Text(e.capitalized).tag(e)
+                                Text(e.isEmpty ? "CLI Default" : e.capitalized).tag(e)
                             }
                         }
 

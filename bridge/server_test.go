@@ -39,8 +39,9 @@ func TestBridgeSecurityAndTranscript(t *testing.T) {
 	}
 
 	srv := NewBridgeServer(ServerOptions{
-		BrainDir: brain,
-		Token:    "test-secret-token-1234567890",
+		BrainDir:  brain,
+		Token:     "test-secret-token-1234567890",
+		StatePath: filepath.Join(t.TempDir(), "state.json"),
 	})
 	h := srv.Handler()
 
@@ -127,5 +128,49 @@ func TestBridgeSecurityAndTranscript(t *testing.T) {
 	}
 	if strings.Contains(up.Name, "..") || !strings.HasPrefix(up.RelativePath, "uploads/") {
 		t.Fatalf("unexpected upload response: %+v", up)
+	}
+
+	// 7. Create & duplicate custom project + workspace snapshot
+	createBody := strings.NewReader(`{"name":"MyApp","workspace_paths":["/tmp/myapp"]}`)
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/projects", createBody)
+	req.Header.Set("Authorization", "Bearer test-secret-token-1234567890")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 create project, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		Project ProjectSummary `json:"project"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Project.Name != "MyApp" || !created.Project.IsCustom {
+		t.Fatalf("unexpected project: %+v", created.Project)
+	}
+
+	// Duplicate that project
+	dupReq := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+created.Project.ID+"/duplicate", strings.NewReader(`{"name":"MyApp v2"}`))
+	dupReq.Header.Set("Authorization", "Bearer test-secret-token-1234567890")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, dupReq)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 duplicate project, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Workspace snapshot returns projects + conversations
+	wsReq := httptest.NewRequest(http.MethodGet, "/api/v1/workspace", nil)
+	wsReq.Header.Set("Authorization", "Bearer test-secret-token-1234567890")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, wsReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 workspace, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var snap WorkspaceSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Projects) < 2 || len(snap.Conversations) != 1 {
+		t.Fatalf("unexpected snapshot: projects=%d convs=%d", len(snap.Projects), len(snap.Conversations))
 	}
 }

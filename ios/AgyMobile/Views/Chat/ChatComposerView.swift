@@ -14,7 +14,7 @@ struct ChatComposerView: View {
     @State private var showFileImporter = false
     @FocusState private var isFocused: Bool
 
-    private let efforts = ["low", "medium", "high", "xhigh", "max"]
+    private let efforts = ["", "low", "medium", "high", "xhigh", "max"]
     private let modes = ["auto", "accept-edits", "plan"]
 
     var body: some View {
@@ -96,10 +96,11 @@ struct ChatComposerView: View {
                             Button {
                                 viewModel.selectedEffort = effort
                             } label: {
+                                let label = effort.isEmpty ? "Default" : effort.capitalized
                                 if viewModel.selectedEffort == effort {
-                                    Label(effort.capitalized, systemImage: "checkmark")
+                                    Label(label, systemImage: "checkmark")
                                 } else {
-                                    Text(effort.capitalized)
+                                    Text(label)
                                 }
                             }
                         }
@@ -107,7 +108,7 @@ struct ChatComposerView: View {
                         HStack(spacing: 4) {
                             Image(systemName: "gauge.with.dots.needle.67percent")
                                 .font(.caption2)
-                            Text(viewModel.selectedEffort.capitalized)
+                            Text(viewModel.selectedEffort.isEmpty ? "Default" : viewModel.selectedEffort.capitalized)
                                 .font(.caption.weight(.medium))
                         }
                         .foregroundStyle(.secondary)

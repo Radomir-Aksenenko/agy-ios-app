@@ -65,7 +65,34 @@ func classifyMediaKind(ext string) (kind string, mimeType string) {
 }
 
 func countConversationMedia(convDir string) int {
-	return len(scanConversationMedia(convDir))
+	entries, err := os.ReadDir(convDir)
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, ent := range entries {
+		name := ent.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		if ent.IsDir() {
+			if name == "uploads" || name == "scratch" || name == "artifacts" || name == "media" {
+				if sub, serr := os.ReadDir(filepath.Join(convDir, name)); serr == nil {
+					for _, se := range sub {
+						if !se.IsDir() && !strings.HasPrefix(se.Name(), ".") && !strings.HasSuffix(se.Name(), ".metadata.json") {
+							count++
+						}
+					}
+				}
+			}
+			continue
+		}
+		if strings.HasSuffix(name, ".metadata.json") {
+			continue
+		}
+		count++
+	}
+	return count
 }
 
 func scanConversationMedia(convDir string) []MediaItem {

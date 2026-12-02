@@ -14,6 +14,7 @@ struct ChatView: View {
 
     init(
         conversation: ConversationSummary?,
+        project: ProjectSummary? = nil,
         profile: ServerProfile?,
         initialPrompt: String? = nil,
         overrideModel: String? = nil,
@@ -21,9 +22,9 @@ struct ChatView: View {
         overrideCwd: String? = nil,
         onConversationCreated: ((String) -> Void)? = nil
     ) {
-        let vm = ChatViewModel(conversation: conversation, profile: profile)
+        let vm = ChatViewModel(conversation: conversation, project: project, profile: profile)
         if let m = overrideModel, !m.isEmpty { vm.selectedModel = m }
-        if let e = overrideEffort, !e.isEmpty { vm.selectedEffort = e }
+        if let e = overrideEffort { vm.selectedEffort = e }
         if let c = overrideCwd, !c.isEmpty { vm.cwd = c }
         _viewModel = StateObject(wrappedValue: vm)
         self.initialPrompt = initialPrompt

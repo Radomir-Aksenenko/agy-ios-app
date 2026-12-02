@@ -15,7 +15,7 @@ struct ServerProfile: Codable, Identifiable, Hashable, Sendable {
         name: String = "My PC",
         baseURL: String,
         defaultModel: String = "",
-        defaultEffort: String = "high",
+        defaultEffort: String = "",
         defaultMode: String = "auto",
         defaultCwd: String = "",
         skipPermissions: Bool = false

@@ -16,6 +16,9 @@ import (
 
 type ChatStreamRequest struct {
 	ConversationID  string   `json:"conversation_id,omitempty"`
+	ProjectID       string   `json:"project_id,omitempty"`
+	WorkspacePaths  []string `json:"workspace_paths,omitempty"`
+	NewProject      bool     `json:"new_project,omitempty"`
 	Prompt          string   `json:"prompt"`
 	Model           string   `json:"model,omitempty"`
 	Effort          string   `json:"effort,omitempty"`
@@ -142,16 +145,44 @@ func (s *BridgeServer) handleChatStream(w http.ResponseWriter, r *http.Request) 
 	}
 
 	args := []string{"-p", promptText, "--output-format", "stream-json"}
+	customProjectID := ""
+	effectiveWorkspaces := append([]string(nil), req.WorkspacePaths...)
+
 	if req.ConversationID != "" {
 		args = append(args, "--conversation", req.ConversationID)
+	} else if req.ProjectID != "" && req.ProjectID != "outside-of-project" {
+		if strings.HasPrefix(req.ProjectID, "custom-") {
+			customProjectID = req.ProjectID
+			s.stateMu.RLock()
+			st := s.loadLocalStateLocked()
+			cp, exists := st.CustomProjects[req.ProjectID]
+			s.stateMu.RUnlock()
+			if exists {
+				if len(effectiveWorkspaces) == 0 {
+					effectiveWorkspaces = append(effectiveWorkspaces, cp.WorkspacePaths...)
+				}
+				if cp.AntigravityProjectID != "" {
+					args = append(args, "--project", cp.AntigravityProjectID)
+				} else {
+					args = append(args, "--new-project")
+				}
+			} else {
+				args = append(args, "--new-project")
+			}
+		} else {
+			args = append(args, "--project", req.ProjectID)
+		}
+	} else if req.NewProject {
+		args = append(args, "--new-project")
 	}
-	if req.Model != "" {
+
+	if req.Model != "" && req.Model != "default" {
 		args = append(args, "--model", req.Model)
 	}
-	if req.Effort != "" {
+	if req.Effort != "" && req.Effort != "default" {
 		args = append(args, "--effort", req.Effort)
 	}
-	if req.Mode != "" {
+	if req.Mode != "" && req.Mode != "default" {
 		args = append(args, "--mode", req.Mode)
 	}
 	if req.SkipPermissions {
@@ -165,11 +196,23 @@ func (s *BridgeServer) handleChatStream(w http.ResponseWriter, r *http.Request) 
 	s.registerRun(runID, req.ConversationID, cancel)
 	defer s.unregisterRun(runID)
 
-	cmd := exec.CommandContext(runCtx, s.opts.AgyBinary, args...)
 	cwd := strings.TrimSpace(req.Cwd)
+	if cwd == "" && len(effectiveWorkspaces) > 0 {
+		cwd = effectiveWorkspaces[0]
+	}
 	if cwd == "" {
 		cwd = s.opts.DefaultCwd
 	}
+	for idx, ws := range effectiveWorkspaces {
+		if idx == 0 && ws == cwd {
+			continue
+		}
+		if fi, err := os.Stat(ws); err == nil && fi.IsDir() {
+			args = append(args, "--add-dir", ws)
+		}
+	}
+
+	cmd := exec.CommandContext(runCtx, s.opts.AgyBinary, args...)
 	if cwd != "" {
 		if fi, err := os.Stat(cwd); err == nil && fi.IsDir() {
 			cmd.Dir = cwd
@@ -390,6 +433,11 @@ func (s *BridgeServer) handleChatStream(w http.ResponseWriter, r *http.Request) 
 				Error:          msg,
 			})
 		}
+	}
+
+	if customProjectID != "" && lastConvID != "" {
+		cpID := customProjectID
+		_ = s.updateConversationOverride(lastConvID, ConversationOverride{Project: &cpID})
 	}
 
 	writeSSE(SSEEvent{

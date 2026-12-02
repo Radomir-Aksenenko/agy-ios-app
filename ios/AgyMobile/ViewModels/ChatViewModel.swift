@@ -14,22 +14,28 @@ final class ChatViewModel: ObservableObject {
     @Published var errorMessage: String?
 
     @Published var selectedModel: String = ""
-    @Published var selectedEffort: String = "high"
+    @Published var selectedEffort: String = ""
     @Published var selectedMode: String = "auto"
     @Published var skipPermissions: Bool = false
     @Published var cwd: String = ""
+    @Published var projectID: String?
+    @Published var projectName: String?
+    @Published var workspacePaths: [String] = []
 
     private var streamTask: Task<Void, Never>?
     private var watchTask: Task<Void, Never>?
 
-    init(conversation: ConversationSummary?, profile: ServerProfile?) {
+    init(conversation: ConversationSummary?, project: ProjectSummary? = nil, profile: ServerProfile?) {
         self.conversationID = conversation?.id
-        self.title = conversation?.displayTitle ?? "New Chat"
+        self.title = conversation?.displayTitle ?? (project.map { "New · \($0.name)" } ?? "New Chat")
         self.selectedModel = profile?.defaultModel ?? ""
-        self.selectedEffort = profile?.defaultEffort ?? "high"
+        self.selectedEffort = profile?.defaultEffort ?? ""
         self.selectedMode = profile?.defaultMode ?? "auto"
         self.skipPermissions = profile?.skipPermissions ?? false
-        self.cwd = profile?.defaultCwd ?? ""
+        self.projectID = conversation?.projectID ?? project?.id
+        self.projectName = conversation?.projectName ?? project?.name
+        self.workspacePaths = conversation?.workspacePaths ?? project?.workspacePaths ?? []
+        self.cwd = project?.primaryWorkspace ?? conversation?.workspacePaths?.first ?? profile?.defaultCwd ?? ""
     }
 
     deinit {
@@ -135,6 +141,9 @@ final class ChatViewModel: ObservableObject {
 
         let payload = ChatStreamPayload(
             conversationID: conversationID,
+            projectID: conversationID == nil ? projectID : nil,
+            workspacePaths: workspacePaths,
+            newProject: false,
             prompt: trimmed,
             model: selectedModel.isEmpty ? nil : selectedModel,
             effort: selectedEffort.isEmpty ? nil : selectedEffort,

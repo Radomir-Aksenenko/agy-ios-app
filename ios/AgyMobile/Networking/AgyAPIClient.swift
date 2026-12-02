@@ -25,6 +25,9 @@ enum APIError: LocalizedError {
 
 struct ChatStreamPayload: Encodable, Sendable {
     let conversationID: String?
+    let projectID: String?
+    let workspacePaths: [String]
+    let newProject: Bool
     let prompt: String
     let model: String?
     let effort: String?
@@ -36,6 +39,9 @@ struct ChatStreamPayload: Encodable, Sendable {
     enum CodingKeys: String, CodingKey {
         case prompt, model, effort, mode, cwd
         case conversationID = "conversation_id"
+        case projectID = "project_id"
+        case workspacePaths = "workspace_paths"
+        case newProject = "new_project"
         case skipPermissions = "skip_permissions"
         case attachmentPaths = "attachment_paths"
     }
@@ -136,6 +142,88 @@ final class AgyAPIClient: Sendable {
         let req = try makeRequest(path: "/api/v1/conversations", contentType: nil)
         let (data, resp) = try await session.data(for: req)
         return try decodeResponse(data, resp, as: ConversationsResponse.self).conversations
+    }
+
+    func fetchWorkspace(includeArchived: Bool = false, includeSubagents: Bool = false) async throws -> WorkspaceSnapshot {
+        var items: [URLQueryItem] = []
+        if includeArchived { items.append(URLQueryItem(name: "include_archived", value: "1")) }
+        if includeSubagents { items.append(URLQueryItem(name: "include_subagents", value: "1")) }
+        let req = try makeRequest(path: "/api/v1/workspace", queryItems: items, contentType: nil)
+        let (data, resp) = try await session.data(for: req)
+        return try decodeResponse(data, resp, as: WorkspaceSnapshot.self)
+    }
+
+    func createProject(name: String, workspacePaths: [String], createDir: Bool = false) async throws -> ProjectSummary {
+        struct Body: Encodable {
+            let name: String
+            let workspacePaths: [String]
+            let createDir: Bool
+            enum CodingKeys: String, CodingKey {
+                case name
+                case workspacePaths = "workspace_paths"
+                case createDir = "create_dir"
+            }
+        }
+        let body = try JSONEncoder().encode(Body(name: name, workspacePaths: workspacePaths, createDir: createDir))
+        let req = try makeRequest(path: "/api/v1/projects", method: "POST", body: body)
+        let (data, resp) = try await session.data(for: req)
+        return try decodeResponse(data, resp, as: ProjectResponse.self).project
+    }
+
+    func duplicateProject(sourceID: String, name: String, workspacePaths: [String], createDir: Bool = false) async throws -> ProjectSummary {
+        struct Body: Encodable {
+            let name: String
+            let workspacePaths: [String]
+            let createDir: Bool
+            enum CodingKeys: String, CodingKey {
+                case name
+                case workspacePaths = "workspace_paths"
+                case createDir = "create_dir"
+            }
+        }
+        let encodedID = sourceID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sourceID
+        let body = try JSONEncoder().encode(Body(name: name, workspacePaths: workspacePaths, createDir: createDir))
+        let req = try makeRequest(path: "/api/v1/projects/\(encodedID)/duplicate", method: "POST", body: body)
+        let (data, resp) = try await session.data(for: req)
+        return try decodeResponse(data, resp, as: ProjectResponse.self).project
+    }
+
+    func deleteProject(projectID: String) async throws {
+        let encodedID = projectID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectID
+        let req = try makeRequest(path: "/api/v1/projects/\(encodedID)", method: "DELETE", contentType: nil)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw APIError.transportError("No HTTP response")
+        }
+        if http.statusCode == 401 { throw APIError.unauthorized }
+        if !(200..<300).contains(http.statusCode) {
+            let errObj = try? JSONDecoder().decode([String: String].self, from: data)
+            throw APIError.serverError(http.statusCode, errObj?["error"] ?? "Delete project failed")
+        }
+    }
+
+    func updateConversationMeta(
+        conversationID: String,
+        title: String? = nil,
+        pinned: Bool? = nil,
+        archived: Bool? = nil
+    ) async throws {
+        struct Patch: Encodable {
+            let title: String?
+            let pinned: Bool?
+            let archived: Bool?
+        }
+        let body = try JSONEncoder().encode(Patch(title: title, pinned: pinned, archived: archived))
+        let req = try makeRequest(path: "/api/v1/conversations/\(conversationID)/meta", method: "POST", body: body)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw APIError.transportError("No HTTP response")
+        }
+        if http.statusCode == 401 { throw APIError.unauthorized }
+        if !(200..<300).contains(http.statusCode) {
+            let errObj = try? JSONDecoder().decode([String: String].self, from: data)
+            throw APIError.serverError(http.statusCode, errObj?["error"] ?? "Update failed")
+        }
     }
 
     func fetchTranscript(conversationID: String) async throws -> TranscriptResponse {

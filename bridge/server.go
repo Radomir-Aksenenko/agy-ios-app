@@ -21,6 +21,7 @@ type ServerOptions struct {
 	Token      string
 	DefaultCwd string
 	Version    string
+	StatePath  string
 }
 
 type BridgeServer struct {
@@ -28,6 +29,8 @@ type BridgeServer struct {
 
 	mu        sync.RWMutex
 	publicURL string
+
+	stateMu sync.RWMutex
 
 	modelsMu      sync.Mutex
 	modelsCache   []ModelInfo
@@ -75,6 +78,9 @@ func (s *BridgeServer) Handler() http.Handler {
 	mux.HandleFunc("/pair", s.handlePairPage)
 	mux.HandleFunc("/api/v1/health", s.requireAuth(s.handleHealth))
 	mux.HandleFunc("/api/v1/models", s.requireAuth(s.handleModels))
+	mux.HandleFunc("/api/v1/workspace", s.requireAuth(s.handleWorkspace))
+	mux.HandleFunc("/api/v1/projects", s.requireAuth(s.handleProjects))
+	mux.HandleFunc("/api/v1/projects/", s.requireAuth(s.handleProjectSubroutes))
 	mux.HandleFunc("/api/v1/conversations", s.requireAuth(s.handleConversations))
 	mux.HandleFunc("/api/v1/conversations/", s.requireAuth(s.handleConversationSubroutes))
 	mux.HandleFunc("/api/v1/uploads", s.requireAuth(s.handleGlobalUpload))
@@ -138,9 +144,133 @@ func (s *BridgeServer) handleModels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"models": models})
 }
 
+func (s *BridgeServer) handleWorkspace(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	incArchived := r.URL.Query().Get("include_archived") == "1" || r.URL.Query().Get("include_archived") == "true"
+	incSubagents := r.URL.Query().Get("include_subagents") == "1" || r.URL.Query().Get("include_subagents") == "true"
+	snap, err := s.loadWorkspaceSnapshot(incArchived, incSubagents)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *BridgeServer) handleProjects(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		incArchived := r.URL.Query().Get("include_archived") == "1" || r.URL.Query().Get("include_archived") == "true"
+		snap, err := s.loadWorkspaceSnapshot(incArchived, false)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"projects": snap.Projects})
+
+	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		var req struct {
+			Name            string   `json:"name"`
+			WorkspacePaths  []string `json:"workspace_paths"`
+			SourceProjectID string   `json:"source_project_id,omitempty"`
+			CreateDir       bool     `json:"create_dir,omitempty"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+			return
+		}
+		proj, err := s.createOrDuplicateProject(req.Name, req.WorkspacePaths, req.SourceProjectID, req.CreateDir)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"project": proj})
+
+	default:
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *BridgeServer) handleProjectSubroutes(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/projects/")
+	parts := strings.SplitN(rest, "/", 2)
+	if len(parts) == 0 || strings.TrimSpace(parts[0]) == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid project id")
+		return
+	}
+	projectID := parts[0]
+
+	if len(parts) == 1 || parts[1] == "" {
+		if r.Method == http.MethodDelete {
+			if err := s.deleteCustomProject(projectID); err != nil {
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"deleted": projectID})
+			return
+		}
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	if parts[1] == "duplicate" && r.Method == http.MethodPost {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		var req struct {
+			Name           string   `json:"name"`
+			WorkspacePaths []string `json:"workspace_paths"`
+			CreateDir      bool     `json:"create_dir,omitempty"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+
+		snap, err := s.loadWorkspaceSnapshot(true, false)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		var source *ProjectSummary
+		for i := range snap.Projects {
+			if snap.Projects[i].ID == projectID {
+				source = &snap.Projects[i]
+				break
+			}
+		}
+		if source == nil {
+			writeJSONError(w, http.StatusNotFound, "source project not found")
+			return
+		}
+		name := strings.TrimSpace(req.Name)
+		if name == "" {
+			name = source.Name + " (Copy)"
+		}
+		paths := req.WorkspacePaths
+		if len(paths) == 0 {
+			paths = source.WorkspacePaths
+		}
+		proj, err := s.createOrDuplicateProject(name, paths, source.ID, req.CreateDir)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"project": proj})
+		return
+	}
+
+	writeJSONError(w, http.StatusNotFound, "unknown project endpoint")
+}
+
 func (s *BridgeServer) handleConversations(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	incArchived := r.URL.Query().Get("include_archived") == "1" || r.URL.Query().Get("include_archived") == "true"
+	incSubagents := r.URL.Query().Get("include_subagents") == "1" || r.URL.Query().Get("include_subagents") == "true"
+	snap, err := s.loadWorkspaceSnapshot(incArchived, incSubagents)
+	if err == nil && len(snap.Conversations) > 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"conversations": snap.Conversations})
 		return
 	}
 	convs, err := s.listConversations(r.Context())
@@ -218,6 +348,23 @@ func (s *BridgeServer) handleConversationSubroutes(w http.ResponseWriter, r *htt
 		}
 		dest := filepath.Join(s.opts.BrainDir, convID, "uploads")
 		s.handleUploadToDir(w, r, dest, "uploads")
+
+	case "meta":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
+		var patch ConversationOverride
+		if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+			return
+		}
+		if err := s.updateConversationOverride(convID, patch); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"updated": convID})
 
 	default:
 		writeJSONError(w, http.StatusNotFound, "unknown conversation endpoint")

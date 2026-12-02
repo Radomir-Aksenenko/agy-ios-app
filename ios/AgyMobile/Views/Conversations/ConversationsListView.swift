@@ -11,6 +11,9 @@ struct ConversationsListView: View {
 
     @State private var navigationPath: [ChatDestination] = []
     @State private var showNewChatSheet = false
+    @State private var preselectedProjectForChat: ProjectSummary?
+    @State private var showCreateProjectSheet = false
+    @State private var projectToDuplicate: ProjectSummary?
     @State private var pendingDelete: ConversationSummary?
 
     var body: some View {
@@ -18,12 +21,12 @@ struct ConversationsListView: View {
             VStack(spacing: 0) {
                 filterBar
 
-                if viewModel.isLoading && viewModel.conversations.isEmpty {
-                    ProgressView("Syncing conversations...")
+                if viewModel.isLoading && viewModel.conversations.isEmpty && viewModel.projects.isEmpty {
+                    ProgressView("Loading Antigravity workspace...")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let err = viewModel.errorMessage, viewModel.conversations.isEmpty {
+                } else if let err = viewModel.errorMessage, viewModel.conversations.isEmpty && viewModel.projects.isEmpty {
                     ContentUnavailableView {
-                        Label("Unable to Load Chats", systemImage: "wifi.exclamationmark")
+                        Label("Unable to Load Workspace", systemImage: "wifi.exclamationmark")
                     } description: {
                         Text(err)
                     } actions: {
@@ -35,62 +38,43 @@ struct ConversationsListView: View {
                         }
                         .buttonStyle(.borderedProminent)
                     }
+                } else if viewModel.filter == .projects && !viewModel.projects.isEmpty {
+                    projectsGroupedList
                 } else {
-                    let items = viewModel.filtered(pinnedIDs: appState.pinnedConversationIDs)
-                    if items.isEmpty {
-                        ContentUnavailableView(
-                            "No Conversations",
-                            systemImage: "bubble.left.and.bubble.right",
-                            description: Text(viewModel.searchText.isEmpty ? "Tap the compose button to start a new Antigravity chat." : "No chats match \"\(viewModel.searchText)\".")
-                        )
-                    } else {
-                        List {
-                            ForEach(items) { conv in
-                                NavigationLink(value: ChatDestination.existing(conv)) {
-                                    ConversationRowView(
-                                        conversation: conv,
-                                        isPinned: appState.pinnedConversationIDs.contains(conv.id)
-                                    )
-                                }
-                                .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                    Button {
-                                        appState.togglePinned(conv.id)
-                                    } label: {
-                                        Label(
-                                            appState.pinnedConversationIDs.contains(conv.id) ? "Unpin" : "Pin",
-                                            systemImage: appState.pinnedConversationIDs.contains(conv.id) ? "pin.slash" : "pin"
-                                        )
-                                    }
-                                    .tint(AgyTheme.accent)
-                                }
-                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                    Button(role: .destructive) {
-                                        pendingDelete = conv
-                                    } label: {
-                                        Label("Delete", systemImage: "trash")
-                                    }
-                                }
-                            }
-                        }
-                        .listStyle(.plain)
-                        .refreshable {
-                            await viewModel.refresh(client: appState.apiClient)
-                        }
-                    }
+                    flatConversationsList
                 }
             }
             .navigationTitle("Antigravity")
-            .searchable(text: $viewModel.searchText, prompt: "Search conversations")
+            .searchable(text: $viewModel.searchText, prompt: "Search projects & chats")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     connectionPill
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showNewChatSheet = true
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Menu {
+                        Toggle("Show Archived", isOn: $viewModel.includeArchived)
+                        Toggle("Show Subagents", isOn: $viewModel.includeSubagents)
                     } label: {
-                        Image(systemName: "square.and.pencil")
-                            .fontWeight(.semibold)
+                        Image(systemName: viewModel.includeArchived || viewModel.includeSubagents
+                              ? "line.3.horizontal.decrease.circle.fill"
+                              : "line.3.horizontal.decrease.circle")
+                    }
+
+                    Menu {
+                        Button {
+                            preselectedProjectForChat = nil
+                            showNewChatSheet = true
+                        } label: {
+                            Label("New Chat", systemImage: "square.and.pencil")
+                        }
+                        Button {
+                            showCreateProjectSheet = true
+                        } label: {
+                            Label("New Project", systemImage: "folder.badge.plus")
+                        }
+                    } label: {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.title3)
                     }
                 }
             }
@@ -107,6 +91,7 @@ struct ConversationsListView: View {
                 case .new(let draft):
                     ChatView(
                         conversation: nil,
+                        project: draft.project,
                         profile: appState.activeProfile,
                         initialPrompt: draft.prompt.isEmpty ? nil : draft.prompt,
                         overrideModel: draft.model,
@@ -119,8 +104,30 @@ struct ConversationsListView: View {
                 }
             }
             .sheet(isPresented: $showNewChatSheet) {
-                NewChatSheet(profile: appState.activeProfile) { draft in
+                NewChatSheet(
+                    projects: viewModel.projects,
+                    preselectedProject: preselectedProjectForChat,
+                    profile: appState.activeProfile
+                ) { draft in
                     navigationPath.append(.new(draft))
+                }
+            }
+            .sheet(isPresented: $showCreateProjectSheet) {
+                ProjectEditorSheet(defaultCwd: appState.activeProfile?.defaultCwd ?? "") { name, paths, createDir in
+                    Task {
+                        if let created = await viewModel.createProject(name: name, workspacePaths: paths, createDir: createDir, client: appState.apiClient) {
+                            appState.showToast("Created project \(created.name)")
+                        }
+                    }
+                }
+            }
+            .sheet(item: $projectToDuplicate) { src in
+                ProjectEditorSheet(sourceProject: src) { name, paths, createDir in
+                    Task {
+                        if let dup = await viewModel.duplicateProject(sourceID: src.id, name: name, workspacePaths: paths, createDir: createDir, client: appState.apiClient) {
+                            appState.showToast("Duplicated as \(dup.name)")
+                        }
+                    }
                 }
             }
             .alert(
@@ -143,7 +150,176 @@ struct ConversationsListView: View {
             .task(id: appState.activeProfileID) {
                 await viewModel.refresh(client: appState.apiClient)
             }
+            .onChange(of: viewModel.includeArchived) { _, _ in
+                Task { await viewModel.refresh(client: appState.apiClient) }
+            }
+            .onChange(of: viewModel.includeSubagents) { _, _ in
+                Task { await viewModel.refresh(client: appState.apiClient) }
+            }
         }
+    }
+
+    private var projectsGroupedList: some View {
+        let visibleProjects = viewModel.visibleProjects(pinnedIDs: appState.pinnedConversationIDs)
+        let pinnedConvs = viewModel.filtered(pinnedIDs: appState.pinnedConversationIDs).filter {
+            $0.isPinned || appState.pinnedConversationIDs.contains($0.id)
+        }
+
+        return Group {
+            if visibleProjects.isEmpty {
+                ContentUnavailableView(
+                    "No Matching Projects",
+                    systemImage: "folder",
+                    description: Text("Try a different search or create a new project.")
+                )
+            } else {
+                List {
+                    if !pinnedConvs.isEmpty && viewModel.searchText.isEmpty {
+                        Section {
+                            ForEach(pinnedConvs) { conv in
+                                conversationLinkRow(conv, showProjectTag: true)
+                            }
+                        } header: {
+                            Label("Pinned", systemImage: "pin.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(AgyTheme.accent)
+                        }
+                    }
+
+                    ForEach(visibleProjects) { project in
+                        let projConvs = viewModel.conversations(for: project.id, pinnedIDs: appState.pinnedConversationIDs)
+                        let expanded = viewModel.isExpanded(project.id)
+
+                        Section {
+                            if expanded {
+                                if projConvs.isEmpty {
+                                    Button {
+                                        startQuickChat(in: project)
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: "plus.bubble")
+                                                .foregroundStyle(AgyTheme.accent)
+                                            Text("Start first chat in \(project.name)")
+                                                .font(.subheadline)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .padding(.vertical, 4)
+                                    }
+                                    .buttonStyle(.plain)
+                                } else {
+                                    ForEach(projConvs) { conv in
+                                        conversationLinkRow(conv, showProjectTag: false)
+                                    }
+                                }
+                            }
+                        } header: {
+                            ProjectSectionHeader(
+                                project: project,
+                                visibleCount: projConvs.count,
+                                isExpanded: expanded,
+                                onToggle: {
+                                    withAnimation(.snappy(duration: 0.2)) {
+                                        viewModel.toggleExpanded(project.id)
+                                    }
+                                },
+                                onNewChat: {
+                                    startQuickChat(in: project)
+                                },
+                                onDuplicate: {
+                                    projectToDuplicate = project
+                                },
+                                onDeleteCustom: project.isCustom ? {
+                                    Task {
+                                        _ = await viewModel.deleteProject(projectID: project.id, client: appState.apiClient)
+                                    }
+                                } : nil
+                            )
+                        }
+                    }
+                }
+                .listStyle(.insetGrouped)
+                .refreshable {
+                    await viewModel.refresh(client: appState.apiClient)
+                }
+            }
+        }
+    }
+
+    private var flatConversationsList: some View {
+        let items = viewModel.filtered(pinnedIDs: appState.pinnedConversationIDs)
+        return Group {
+            if items.isEmpty {
+                ContentUnavailableView(
+                    "No Conversations",
+                    systemImage: "bubble.left.and.bubble.right",
+                    description: Text(viewModel.searchText.isEmpty ? "Tap + to start a new Antigravity chat." : "No chats match \"\(viewModel.searchText)\".")
+                )
+            } else {
+                List {
+                    ForEach(items) { conv in
+                        conversationLinkRow(conv, showProjectTag: true)
+                    }
+                }
+                .listStyle(.plain)
+                .refreshable {
+                    await viewModel.refresh(client: appState.apiClient)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func conversationLinkRow(_ conv: ConversationSummary, showProjectTag: Bool) -> some View {
+        let isPinned = conv.isPinned || appState.pinnedConversationIDs.contains(conv.id)
+        NavigationLink(value: ChatDestination.existing(conv)) {
+            ConversationRowView(
+                conversation: conv,
+                isPinned: isPinned,
+                showProjectTag: showProjectTag
+            )
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            Button {
+                appState.togglePinned(conv.id)
+                Task { await viewModel.togglePinnedServer(conv, localPinned: isPinned, client: appState.apiClient) }
+            } label: {
+                Label(isPinned ? "Unpin" : "Pin", systemImage: isPinned ? "pin.slash" : "pin")
+            }
+            .tint(AgyTheme.accent)
+
+            Button {
+                let matchedProj = viewModel.projects.first(where: { $0.id == conv.resolvedProjectID })
+                startQuickChat(in: matchedProj)
+            } label: {
+                Label("New in Project", systemImage: "plus.square.on.square")
+            }
+            .tint(.indigo)
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(role: .destructive) {
+                pendingDelete = conv
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+
+            Button {
+                Task { await viewModel.toggleArchived(conv, client: appState.apiClient) }
+            } label: {
+                Label(conv.isArchived ? "Unarchive" : "Archive", systemImage: conv.isArchived ? "tray.and.arrow.up" : "archivebox")
+            }
+            .tint(.orange)
+        }
+    }
+
+    private func startQuickChat(in project: ProjectSummary?) {
+        let draft = NewChatDraft(
+            project: project,
+            prompt: "",
+            model: appState.activeProfile?.defaultModel ?? "",
+            effort: appState.activeProfile?.defaultEffort ?? "",
+            cwd: project?.primaryWorkspace ?? appState.activeProfile?.defaultCwd ?? ""
+        )
+        navigationPath.append(.new(draft))
     }
 
     private var filterBar: some View {
@@ -214,12 +390,104 @@ struct ConversationsListView: View {
     }
 }
 
+private struct ProjectSectionHeader: View {
+    let project: ProjectSummary
+    let visibleCount: Int
+    let isExpanded: Bool
+    let onToggle: () -> Void
+    let onNewChat: () -> Void
+    let onDuplicate: () -> Void
+    let onDeleteCustom: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: onToggle) {
+                HStack(spacing: 7) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12)
+
+                    Image(systemName: project.isCustom ? "folder.badge.gearshape" : "folder.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(AgyTheme.accent)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 5) {
+                            Text(project.name)
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.primary)
+                                .textCase(nil)
+                                .lineLimit(1)
+                            if project.runningCount > 0 {
+                                Circle()
+                                    .fill(AgyTheme.success)
+                                    .frame(width: 7, height: 7)
+                            }
+                        }
+                        if let ws = project.primaryWorkspace, !ws.isEmpty {
+                            Text(ws)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.tertiary)
+                                .textCase(nil)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Text("\(visibleCount)")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(AgyTheme.bgSecondary, in: Capsule())
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onNewChat) {
+                Image(systemName: "plus")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(AgyTheme.accent)
+                    .padding(6)
+                    .background(AgyTheme.accentSoft, in: Circle())
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                Button(action: onNewChat) {
+                    Label("New Chat in Project", systemImage: "square.and.pencil")
+                }
+                Button(action: onDuplicate) {
+                    Label("Duplicate Project", systemImage: "doc.on.doc")
+                }
+                if let onDeleteCustom {
+                    Divider()
+                    Button(role: .destructive, action: onDeleteCustom) {
+                        Label("Remove Custom Project", systemImage: "trash")
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
 private struct ConversationRowView: View {
     let conversation: ConversationSummary
     let isPinned: Bool
+    let showProjectTag: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 if isPinned {
                     Image(systemName: "pin.fill")
@@ -232,24 +500,32 @@ private struct ConversationRowView: View {
                         .frame(width: 7, height: 7)
                 }
                 Text(conversation.displayTitle)
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(conversation.isArchived ? .secondary : .primary)
                     .lineLimit(2)
                 Spacer()
             }
 
-            HStack(spacing: 10) {
+            if let preview = conversation.preview, !preview.isEmpty {
+                Text(preview)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            HStack(spacing: 8) {
+                if showProjectTag, let pName = conversation.projectName, !pName.isEmpty {
+                    PillBadge(text: pName, color: .secondary, icon: "folder")
+                }
                 if !conversation.modifiedAt.isEmpty {
                     Text(conversation.modifiedAt)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                if !conversation.sizeLabel.isEmpty {
-                    Text(conversation.sizeLabel)
-                        .font(.caption)
+                        .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
                 Spacer()
+                if conversation.isArchived {
+                    PillBadge(text: "Archived", color: .orange)
+                }
                 if conversation.mediaCount > 0 {
                     PillBadge(
                         text: "\(conversation.mediaCount)",
@@ -262,6 +538,6 @@ private struct ConversationRowView: View {
                 }
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 3)
     }
 }
