@@ -1,0 +1,519 @@
+import Foundation
+import SwiftUI
+import UIKit
+import WebKit
+
+struct ExtractedWebMedia: Identifiable, Hashable {
+    let id = UUID()
+    let name: String
+    let mimeType: String
+    let data: Data
+
+    var isImage: Bool {
+        mimeType.lowercased().hasPrefix("image/")
+    }
+}
+
+final class RemoteWebController: ObservableObject {
+    @Published var currentURL: String = ""
+    @Published var pageTitle: String = "Antigravity"
+    @Published var isLoading: Bool = false
+    @Published var estimatedProgress: Double = 0
+    @Published var canGoBack: Bool = false
+    @Published var canGoForward: Bool = false
+    @Published var downloadStatus: String?
+    @Published var downloadedFileURL: URL?
+    @Published var extractedMedia: [ExtractedWebMedia] = []
+    @Published var isExtractingMedia: Bool = false
+    @Published var showMediaGallery: Bool = false
+
+    weak var webView: WKWebView?
+
+    func load(_ urlString: String) {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = trimmed.contains("://") ? trimmed : "https://" + trimmed
+        guard let url = URL(string: normalized) else { return }
+        webView?.load(URLRequest(url: url))
+    }
+
+    func reload() {
+        webView?.reload()
+    }
+
+    func goBack() {
+        webView?.goBack()
+    }
+
+    func goForward() {
+        webView?.goForward()
+    }
+
+    func applyVisualPreferences(performanceMode: Bool, compactMobile: Bool, zoomPercent: Int) {
+        let js = Self.buildVisualPreferencesJS(
+            performanceMode: performanceMode,
+            compactMobile: compactMobile,
+            zoomPercent: zoomPercent
+        )
+        webView?.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func extractChatMedia() {
+        guard let webView else { return }
+        isExtractingMedia = true
+        extractedMedia = []
+
+        let js = """
+        (async () => {
+          const results = [];
+          const seen = new Set();
+          const imgs = Array.from(document.querySelectorAll('img'));
+          for (const img of imgs) {
+            try {
+              const rect = img.getBoundingClientRect();
+              if (rect.width < 48 || rect.height < 48) continue;
+              const src = img.currentSrc || img.src || '';
+              if (!src || seen.has(src)) continue;
+              seen.add(src);
+              let dataURL = '';
+              if (src.startsWith('data:image/')) {
+                dataURL = src;
+              } else {
+                const resp = await fetch(src, { credentials: 'include' });
+                const blob = await resp.blob();
+                if (!blob.type.startsWith('image/') || blob.size < 1024) continue;
+                dataURL = await new Promise((resolve, reject) => {
+                  const reader = new FileReader();
+                  reader.onloadend = () => resolve(reader.result || '');
+                  reader.onerror = reject;
+                  reader.readAsDataURL(blob);
+                });
+              }
+              if (dataURL && dataURL.includes(',')) {
+                const alt = (img.alt || '').trim().replace(/[^a-zA-Z0-9._-]/g, '_');
+                const ext = (dataURL.match(/^data:image\\/([a-zA-Z0-9+.-]+)/) || [])[1] || 'png';
+                const cleanExt = ext.replace('jpeg', 'jpg').replace('svg+xml', 'svg');
+                results.push({
+                  name: (alt ? alt.slice(0, 40) : 'media_' + (results.length + 1)) + '.' + cleanExt,
+                  dataURL: dataURL
+                });
+              }
+              if (results.length >= 30) break;
+            } catch (e) {}
+          }
+          window.webkit.messageHandlers.agyMedia.postMessage({ type: 'mediaList', items: results });
+        })();
+        """
+        webView.evaluateJavaScript(js) { [weak self] _, err in
+            if err != nil {
+                Task { @MainActor in
+                    self?.isExtractingMedia = false
+                }
+            }
+        }
+    }
+
+    static func clearWebData() async {
+        let store = WKWebsiteDataStore.default()
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        let records = await store.dataRecords(ofTypes: types)
+        await store.removeData(ofTypes: types, for: records)
+    }
+
+    static func buildBootstrapScript(performanceMode: Bool, compactMobile: Bool, zoomPercent: Int) -> String {
+        let visual = buildVisualPreferencesJS(
+            performanceMode: performanceMode,
+            compactMobile: compactMobile,
+            zoomPercent: zoomPercent
+        )
+        return """
+        (() => {
+          if (window.__agyMobileBootstrapped) return;
+          window.__agyMobileBootstrapped = true;
+
+          // Prevent Safari auto-zoom when focusing prompt inputs
+          const ensureViewport = () => {
+            let meta = document.querySelector('meta[name="viewport"]');
+            if (!meta) {
+              meta = document.createElement('meta');
+              meta.name = 'viewport';
+              document.head && document.head.appendChild(meta);
+            }
+            meta.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover';
+          };
+          if (document.head) ensureViewport();
+          else document.addEventListener('DOMContentLoaded', ensureViewport);
+
+          // Intercept blob: and data: downloads that WKWebView drops silently
+          document.addEventListener('click', async (ev) => {
+            const a = ev.target && ev.target.closest ? ev.target.closest('a[download], a[href^="blob:"], a[href^="data:"]') : null;
+            if (!a) return;
+            const href = a.getAttribute('href') || '';
+            if (!href.startsWith('blob:') && !href.startsWith('data:')) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            try {
+              const resp = await fetch(href);
+              const blob = await resp.blob();
+              const dataURL = await new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onloadend = () => resolve(reader.result || '');
+                reader.onerror = reject;
+                reader.readAsDataURL(blob);
+              });
+              const filename = a.getAttribute('download') || 'download';
+              window.webkit.messageHandlers.agyDownload.postMessage({
+                filename: filename,
+                mimeType: blob.type || 'application/octet-stream',
+                dataURL: dataURL
+              });
+            } catch (e) {}
+          }, true);
+
+          // Watch for agent run completion (Stop button appearing -> disappearing) to trigger iOS notification
+          let wasBusy = false;
+          let idleTimer = null;
+          const checkBusy = () => {
+            const stopBtn = document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Cancel" i], button[title*="Stop" i], [data-testid*="stop" i]');
+            const busy = Boolean(stopBtn && stopBtn.offsetParent !== null);
+            if (busy) {
+              wasBusy = true;
+              if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+            } else if (wasBusy && !idleTimer) {
+              idleTimer = setTimeout(() => {
+                const stillStop = document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Cancel" i], button[title*="Stop" i]');
+                if (!stillStop || stillStop.offsetParent === null) {
+                  wasBusy = false;
+                  window.webkit.messageHandlers.agyNotify.postMessage({
+                    title: document.title || 'Antigravity',
+                    body: 'Finished working in your desktop session.'
+                  });
+                }
+                idleTimer = null;
+              }, 2200);
+            }
+          };
+          setInterval(checkBusy, 2000);
+        })();
+        \(visual)
+        """
+    }
+
+    static func buildVisualPreferencesJS(performanceMode: Bool, compactMobile: Bool, zoomPercent: Int) -> String {
+        let clampedZoom = max(75, min(125, zoomPercent))
+        let zoomRatio = String(format: "%.2f", Double(clampedZoom) / 100.0)
+        var css = """
+        html, body {
+          -webkit-text-size-adjust: 100% !important;
+          -webkit-tap-highlight-color: transparent !important;
+          overscroll-behavior-y: contain;
+        }
+        input, textarea, [contenteditable="true"] {
+          font-size: 16px !important;
+        }
+        """
+
+        if performanceMode {
+            css += """
+            *, *::before, *::after {
+              backdrop-filter: none !important;
+              -webkit-backdrop-filter: none !important;
+              transition-duration: 0.08s !important;
+            }
+            pre, code, [class*="scroll"], [class*="Scroll"] {
+              -webkit-overflow-scrolling: touch !important;
+            }
+            """
+        }
+
+        if compactMobile {
+            css += """
+            html {
+              zoom: \(zoomRatio);
+            }
+            button, a, [role="button"] {
+              touch-action: manipulation;
+            }
+            ::-webkit-scrollbar {
+              width: 3px;
+              height: 3px;
+            }
+            """
+        }
+
+        let escaped = css
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "`", with: "\\`")
+            .replacingOccurrences(of: "\n", with: "\\n")
+
+        return """
+        (() => {
+          const inject = () => {
+            let el = document.getElementById('agy-mobile-opt-css');
+            if (!el) {
+              el = document.createElement('style');
+              el.id = 'agy-mobile-opt-css';
+              (document.head || document.documentElement).appendChild(el);
+            }
+            el.textContent = `\(escaped)`;
+          };
+          if (document.head || document.documentElement) inject();
+          else document.addEventListener('DOMContentLoaded', inject);
+        })();
+        """
+    }
+}
+
+struct RemoteWebView: UIViewRepresentable {
+    @ObservedObject var controller: RemoteWebController
+    let initialURL: String
+    let performanceMode: Bool
+    let compactMobile: Bool
+    let zoomPercent: Int
+    let desktopUserAgent: Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(controller: controller)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .default()
+        cfg.allowsInlineMediaPlayback = true
+        cfg.mediaTypesRequiringUserActionForPlayback = []
+        cfg.defaultWebpagePreferences.allowsContentJavaScript = true
+        cfg.defaultWebpagePreferences.preferredContentMode = desktopUserAgent ? .desktop : .mobile
+
+        let ucc = WKUserContentController()
+        let bootstrap = RemoteWebController.buildBootstrapScript(
+            performanceMode: performanceMode,
+            compactMobile: compactMobile,
+            zoomPercent: zoomPercent
+        )
+        ucc.addUserScript(WKUserScript(source: bootstrap, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
+        ucc.add(context.coordinator, name: "agyDownload")
+        ucc.add(context.coordinator, name: "agyMedia")
+        ucc.add(context.coordinator, name: "agyNotify")
+        cfg.userContentController = ucc
+
+        let webView = WKWebView(frame: .zero, configuration: cfg)
+        webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
+        webView.allowsBackForwardNavigationGestures = true
+        webView.isOpaque = false
+        webView.backgroundColor = .systemBackground
+        webView.scrollView.backgroundColor = .systemBackground
+        webView.scrollView.keyboardDismissMode = .interactive
+
+        // Clean Safari UA so Google Sign-In works cleanly without 403 disallowed_useragent
+        webView.customUserAgent = desktopUserAgent
+            ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+            : "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+
+        context.coordinator.observe(webView)
+        controller.webView = webView
+
+        if let url = URL(string: initialURL) {
+            webView.load(URLRequest(url: url))
+        }
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        let expectedUA = desktopUserAgent
+            ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+            : "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+        if webView.customUserAgent != expectedUA {
+            webView.customUserAgent = expectedUA
+            webView.reload()
+        }
+        controller.applyVisualPreferences(
+            performanceMode: performanceMode,
+            compactMobile: compactMobile,
+            zoomPercent: zoomPercent
+        )
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler {
+        let controller: RemoteWebController
+        private var observations: [NSKeyValueObservation] = []
+        private var activeDownloadDest: URL?
+
+        init(controller: RemoteWebController) {
+            self.controller = controller
+        }
+
+        func observe(_ webView: WKWebView) {
+            observations = [
+                webView.observe(\.isLoading, options: .new) { [weak self] wv, _ in
+                    Task { @MainActor in self?.controller.isLoading = wv.isLoading }
+                },
+                webView.observe(\.estimatedProgress, options: .new) { [weak self] wv, _ in
+                    Task { @MainActor in self?.controller.estimatedProgress = wv.estimatedProgress }
+                },
+                webView.observe(\.canGoBack, options: .new) { [weak self] wv, _ in
+                    Task { @MainActor in self?.controller.canGoBack = wv.canGoBack }
+                },
+                webView.observe(\.canGoForward, options: .new) { [weak self] wv, _ in
+                    Task { @MainActor in self?.controller.canGoForward = wv.canGoForward }
+                },
+                webView.observe(\.url, options: .new) { [weak self] wv, _ in
+                    Task { @MainActor in self?.controller.currentURL = wv.url?.absoluteString ?? "" }
+                },
+                webView.observe(\.title, options: .new) { [weak self] wv, _ in
+                    Task { @MainActor in
+                        if let t = wv.title, !t.isEmpty {
+                            self?.controller.pageTitle = t
+                        }
+                    }
+                }
+            ]
+        }
+
+        // Handle target="_blank" and Google Sign-In popups in the same WebView
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+                webView.load(URLRequest(url: url))
+            }
+            return nil
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            if navigationAction.shouldPerformDownload {
+                decisionHandler(.download)
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationResponse: WKNavigationResponse,
+            decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+        ) {
+            if !navigationResponse.canShowMIMEType {
+                decisionHandler(.download)
+                return
+            }
+            if let http = navigationResponse.response as? HTTPURLResponse,
+               let disp = http.value(forHTTPHeaderField: "Content-Disposition"),
+               disp.lowercased().contains("attachment") {
+                decisionHandler(.download)
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+            download.delegate = self
+        }
+
+        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+            download.delegate = self
+        }
+
+        func download(
+            _ download: WKDownload,
+            decideDestinationUsing response: URLResponse,
+            suggestedFilename: String,
+            completionHandler: @escaping (URL?) -> Void
+        ) {
+            let safeName = suggestedFilename.isEmpty ? "download.bin" : suggestedFilename
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("AgyDownloads", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let dest = dir.appendingPathComponent("\(Int(Date().timeIntervalSince1970))_\(safeName)")
+            activeDownloadDest = dest
+            Task { @MainActor in
+                controller.downloadStatus = "Downloading \(safeName)..."
+            }
+            completionHandler(dest)
+        }
+
+        func downloadDidFinish(_ download: WKDownload) {
+            let dest = activeDownloadDest
+            Task { @MainActor in
+                controller.downloadStatus = nil
+                if let dest {
+                    controller.downloadedFileURL = dest
+                    AgyTheme.hapticSuccess()
+                }
+            }
+        }
+
+        func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+            Task { @MainActor in
+                controller.downloadStatus = nil
+            }
+        }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard let dict = message.body as? [String: Any] else { return }
+
+            switch message.name {
+            case "agyDownload":
+                guard let dataURL = dict["dataURL"] as? String,
+                      let data = Self.decodeDataURL(dataURL) else { return }
+                let filename = (dict["filename"] as? String)?.isEmpty == false ? (dict["filename"] as! String) : "download"
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent("AgyDownloads", isDirectory: true)
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let dest = dir.appendingPathComponent("\(Int(Date().timeIntervalSince1970))_\(filename)")
+                try? data.write(to: dest, options: .atomic)
+                Task { @MainActor in
+                    self.controller.downloadedFileURL = dest
+                    AgyTheme.hapticSuccess()
+                }
+
+            case "agyMedia":
+                let rawItems = dict["items"] as? [[String: Any]] ?? []
+                var decoded: [ExtractedWebMedia] = []
+                for item in rawItems {
+                    guard let name = item["name"] as? String,
+                          let dataURL = item["dataURL"] as? String,
+                          let data = Self.decodeDataURL(dataURL) else { continue }
+                    let mime = Self.extractMime(dataURL)
+                    decoded.append(ExtractedWebMedia(name: name, mimeType: mime, data: data))
+                }
+                Task { @MainActor in
+                    self.controller.extractedMedia = decoded
+                    self.controller.isExtractingMedia = false
+                    self.controller.showMediaGallery = true
+                }
+
+            case "agyNotify":
+                let title = (dict["title"] as? String) ?? "Antigravity"
+                let body = (dict["body"] as? String) ?? "Finished working."
+                Task { @MainActor in
+                    await NotificationManager.shared.notifyCompletion(
+                        conversationID: nil,
+                        title: title,
+                        preview: body,
+                        isError: false
+                    )
+                }
+
+            default:
+                break
+            }
+        }
+
+        private static func decodeDataURL(_ raw: String) -> Data? {
+            guard let comma = raw.firstIndex(of: ",") else { return nil }
+            let b64 = String(raw[raw.index(after: comma)...])
+            return Data(base64Encoded: b64, options: .ignoreUnknownCharacters)
+        }
+
+        private static func extractMime(_ raw: String) -> String {
+            guard raw.hasPrefix("data:"),
+                  let semi = raw.firstIndex(of: ";") else { return "image/png" }
+            return String(raw[raw.index(raw.startIndex, offsetBy: 5)..<semi])
+        }
+    }
+}
