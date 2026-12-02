@@ -6,6 +6,7 @@ struct ChatView: View {
 
     @State private var draftText = ""
     @State private var showMediaSheet = false
+    @State private var showInspectorSheet = false
     @State private var selectedMedia: MediaItem?
     @State private var initialPromptSent = false
 
@@ -18,13 +19,21 @@ struct ChatView: View {
         profile: ServerProfile?,
         initialPrompt: String? = nil,
         overrideModel: String? = nil,
+        overrideAgent: String? = nil,
         overrideEffort: String? = nil,
+        overrideMode: String? = nil,
+        overrideSandbox: Bool? = nil,
+        overrideSkipPermissions: Bool? = nil,
         overrideCwd: String? = nil,
         onConversationCreated: ((String) -> Void)? = nil
     ) {
         let vm = ChatViewModel(conversation: conversation, project: project, profile: profile)
         if let m = overrideModel, !m.isEmpty { vm.selectedModel = m }
+        if let a = overrideAgent, !a.isEmpty { vm.selectedAgent = a }
         if let e = overrideEffort { vm.selectedEffort = e }
+        if let md = overrideMode, !md.isEmpty { vm.selectedMode = md }
+        if let sb = overrideSandbox { vm.sandbox = sb }
+        if let sp = overrideSkipPermissions { vm.skipPermissions = sp }
         if let c = overrideCwd, !c.isEmpty { vm.cwd = c }
         _viewModel = StateObject(wrappedValue: vm)
         self.initialPrompt = initialPrompt
@@ -104,7 +113,12 @@ struct ChatView: View {
                 text: $draftText,
                 viewModel: viewModel,
                 models: appState.models,
+                slashCommands: appState.customizations?.slashCommands ?? [],
+                agents: appState.customizations?.agents ?? [],
                 apiClient: appState.apiClient,
+                onOpenFilesPicker: {
+                    showInspectorSheet = true
+                },
                 onSend: {
                     let prompt = draftText
                     draftText = ""
@@ -136,6 +150,12 @@ struct ChatView: View {
                         }
                     }
                 }
+
+                Button {
+                    showInspectorSheet = true
+                } label: {
+                    Image(systemName: "sidebar.right")
+                }
             }
         }
         .sheet(isPresented: $showMediaSheet) {
@@ -146,6 +166,17 @@ struct ChatView: View {
                     initialMedia: viewModel.media,
                     apiClient: client
                 )
+            }
+        }
+        .sheet(isPresented: $showInspectorSheet) {
+            if let client = appState.apiClient {
+                ChatInspectorSheet(viewModel: viewModel, apiClient: client) { mention in
+                    if draftText.isEmpty || draftText.hasSuffix(" ") {
+                        draftText += mention + " "
+                    } else {
+                        draftText += " " + mention + " "
+                    }
+                }
             }
         }
         .sheet(item: $selectedMedia) { item in
@@ -163,11 +194,16 @@ struct ChatView: View {
             viewModel.startWatching(client: appState.apiClient)
             if let initial = initialPrompt, !initial.isEmpty, !initialPromptSent {
                 initialPromptSent = true
-                viewModel.send(
-                    prompt: initial,
-                    client: appState.apiClient,
-                    onConversationCreated: onConversationCreated
-                )
+                // If it's a bare slash command ending with space (e.g. "/plan "), prefill composer instead of firing empty command
+                if initial.hasPrefix("/") && initial.hasSuffix(" ") && !initial.trimmingCharacters(in: .whitespaces).contains(" ") {
+                    draftText = initial
+                } else {
+                    viewModel.send(
+                        prompt: initial,
+                        client: appState.apiClient,
+                        onConversationCreated: onConversationCreated
+                    )
+                }
             }
         }
         .onDisappear {
@@ -177,12 +213,12 @@ struct ChatView: View {
 
     private var emptyChatState: some View {
         VStack(spacing: 12) {
-            Image(systemName: "sparkles")
+            Image(systemName: viewModel.isOrchestratorModel ? "cpu.fill" : "sparkles")
                 .font(.system(size: 36))
-                .foregroundStyle(AgyTheme.accent)
-            Text("Start a conversation")
+                .foregroundStyle(viewModel.isOrchestratorModel ? .indigo : AgyTheme.accent)
+            Text(viewModel.projectName.map { "Chat in \($0)" } ?? "Start a conversation")
                 .font(.headline)
-            Text("Messages run directly on your Antigravity workstation with full access to tools, files, and media.")
+            Text("Type a message, tap / for slash commands & skills, or tap @ to reference project files.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

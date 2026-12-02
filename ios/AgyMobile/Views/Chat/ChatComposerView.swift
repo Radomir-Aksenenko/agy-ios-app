@@ -6,19 +6,75 @@ struct ChatComposerView: View {
     @Binding var text: String
     @ObservedObject var viewModel: ChatViewModel
     let models: [ModelInfo]
+    let slashCommands: [SlashCommandInfo]
+    let agents: [AgentInfo]
     let apiClient: AgyAPIClient?
+    let onOpenFilesPicker: () -> Void
     let onSend: () -> Void
     let onStop: () -> Void
 
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var showFileImporter = false
+    @State private var showSlashSheet = false
     @FocusState private var isFocused: Bool
 
     private let efforts = ["", "low", "medium", "high", "xhigh", "max"]
     private let modes = ["auto", "accept-edits", "plan"]
 
+    private var orchestratorModels: [ModelInfo] {
+        models.filter(\.isOrchestrator)
+    }
+
+    private var standardModels: [ModelInfo] {
+        models.filter { !$0.isOrchestrator }
+    }
+
+    // Inline slash suggestions when user starts typing "/"
+    private var matchingSlashSuggestions: [SlashCommandInfo] {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("/"), !trimmed.contains(" ") else { return [] }
+        let q = trimmed.lowercased()
+        return Array(
+            slashCommands.filter {
+                $0.command.lowercased().hasPrefix(q) || $0.title.lowercased().contains(q.dropFirst())
+            }.prefix(6)
+        )
+    }
+
     var body: some View {
         VStack(spacing: 8) {
+            if !matchingSlashSuggestions.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(matchingSlashSuggestions) { cmd in
+                        Button {
+                            text = cmd.command + " "
+                            AgyTheme.hapticLight()
+                        } label: {
+                            HStack(spacing: 10) {
+                                Text(cmd.command)
+                                    .font(.caption.monospaced().weight(.bold))
+                                    .foregroundStyle(AgyTheme.accent)
+                                Text(cmd.description)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.plain)
+                        Divider().padding(.leading, 14)
+                    }
+                }
+                .background(AgyTheme.bgSecondary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(AgyTheme.border, lineWidth: 0.75)
+                )
+                .padding(.horizontal, 12)
+            }
+
             if !viewModel.pendingAttachments.isEmpty || viewModel.isUploading {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -59,36 +115,66 @@ struct ChatComposerView: View {
                 }
             }
 
-            // Compact model & effort controls
+            // Compact Orchestrator / Model / Effort / Mode / Slash / @ bar
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     Menu {
-                        ForEach(models) { model in
-                            Button {
-                                viewModel.selectedModel = model.id
-                                AgyTheme.hapticLight()
-                            } label: {
-                                if viewModel.selectedModel == model.id {
-                                    Label(model.name, systemImage: "checkmark")
-                                } else {
-                                    Text(model.name)
+                        Button {
+                            viewModel.selectedModel = ""
+                        } label: {
+                            if viewModel.selectedModel.isEmpty {
+                                Label("CLI Default", systemImage: "checkmark")
+                            } else {
+                                Text("CLI Default")
+                            }
+                        }
+                        if !orchestratorModels.isEmpty {
+                            Section("Orchestrator") {
+                                ForEach(orchestratorModels) { model in
+                                    Button {
+                                        viewModel.selectedModel = model.id
+                                        AgyTheme.hapticLight()
+                                    } label: {
+                                        if viewModel.selectedModel == model.id {
+                                            Label(model.name, systemImage: "checkmark")
+                                        } else {
+                                            Text(model.name)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Section("Models") {
+                            ForEach(standardModels) { model in
+                                Button {
+                                    viewModel.selectedModel = model.id
+                                    AgyTheme.hapticLight()
+                                } label: {
+                                    if viewModel.selectedModel == model.id {
+                                        Label(model.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(model.name)
+                                    }
                                 }
                             }
                         }
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: "sparkles")
+                            Image(systemName: viewModel.isOrchestratorModel ? "cpu.fill" : "sparkles")
                                 .font(.caption2)
                             Text(selectedModelName)
-                                .font(.caption.weight(.medium))
+                                .font(.caption.weight(.semibold))
                                 .lineLimit(1)
                             Image(systemName: "chevron.up.chevron.down")
                                 .font(.system(size: 9))
                         }
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(viewModel.isOrchestratorModel ? .white : .primary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(AgyTheme.bgSecondary, in: Capsule())
+                        .background(
+                            viewModel.isOrchestratorModel ? Color.indigo : AgyTheme.bgSecondary,
+                            in: Capsule()
+                        )
                     }
 
                     Menu {
@@ -137,6 +223,36 @@ struct ChatComposerView: View {
                             .padding(.vertical, 5)
                             .background(AgyTheme.bgSecondary, in: Capsule())
                     }
+
+                    if !viewModel.selectedAgent.isEmpty && viewModel.selectedAgent != "default" {
+                        PillBadge(text: viewModel.selectedAgent, color: .indigo, icon: "person.fill")
+                    }
+
+                    if viewModel.sandbox {
+                        PillBadge(text: "Sandbox", color: .teal, icon: "lock.shield")
+                    }
+
+                    Button {
+                        showSlashSheet = true
+                    } label: {
+                        Text("/")
+                            .font(.caption.monospaced().weight(.bold))
+                            .foregroundStyle(AgyTheme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(AgyTheme.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: onOpenFilesPicker) {
+                        Text("@")
+                            .font(.caption.monospaced().weight(.bold))
+                            .foregroundStyle(AgyTheme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(AgyTheme.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 14)
             }
@@ -152,6 +268,15 @@ struct ChatComposerView: View {
                     } label: {
                         Label("Choose File", systemImage: "folder")
                     }
+                    Divider()
+                    Button {
+                        showSlashSheet = true
+                    } label: {
+                        Label("Slash Commands (/)", systemImage: "command")
+                    }
+                    Button(action: onOpenFilesPicker) {
+                        Label("Mention Workspace File (@)", systemImage: "at")
+                    }
                 } label: {
                     Image(systemName: "plus.circle.fill")
                         .font(.system(size: 28))
@@ -159,7 +284,7 @@ struct ChatComposerView: View {
                 }
                 .padding(.bottom, 4)
 
-                TextField("Message Antigravity...", text: $text, axis: .vertical)
+                TextField("Message or /command...", text: $text, axis: .vertical)
                     .lineLimit(1...6)
                     .focused($isFocused)
                     .padding(.horizontal, 14)
@@ -197,6 +322,16 @@ struct ChatComposerView: View {
         .background(.bar)
         .overlay(alignment: .top) {
             Divider()
+        }
+        .sheet(isPresented: $showSlashSheet) {
+            SlashCommandPickerSheet(commands: slashCommands) { cmd in
+                if text.isEmpty {
+                    text = cmd.command + " "
+                } else {
+                    text = cmd.command + " " + text
+                }
+                AgyTheme.hapticLight()
+            }
         }
         .onChange(of: selectedPhotoItem) { _, newItem in
             guard let newItem else { return }
@@ -242,5 +377,76 @@ struct ChatComposerView: View {
             return m.name
         }
         return viewModel.selectedModel.isEmpty ? "Default Model" : viewModel.selectedModel
+    }
+}
+
+private struct SlashCommandPickerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let commands: [SlashCommandInfo]
+    let onPick: (SlashCommandInfo) -> Void
+
+    @State private var search = ""
+
+    private var filtered: [SlashCommandInfo] {
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty { return commands }
+        return commands.filter {
+            $0.command.lowercased().contains(q)
+                || $0.title.lowercased().contains(q)
+                || $0.description.lowercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                let builtins = filtered.filter { $0.category == "builtin" }
+                let skills = filtered.filter { $0.category != "builtin" }
+
+                if !builtins.isEmpty {
+                    Section("Antigravity Commands") {
+                        ForEach(builtins) { cmd in
+                            row(cmd)
+                        }
+                    }
+                }
+                if !skills.isEmpty {
+                    Section("Installed Skills") {
+                        ForEach(skills) { cmd in
+                            row(cmd)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Slash Commands")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $search, prompt: "Search commands & skills")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func row(_ cmd: SlashCommandInfo) -> some View {
+        Button {
+            dismiss()
+            onPick(cmd)
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(cmd.command)
+                    .font(.subheadline.monospaced().weight(.bold))
+                    .foregroundStyle(AgyTheme.accent)
+                if !cmd.description.isEmpty {
+                    Text(cmd.description)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+        .buttonStyle(.plain)
     }
 }

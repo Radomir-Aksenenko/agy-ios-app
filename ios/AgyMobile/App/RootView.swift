@@ -8,16 +8,30 @@ struct RootView: View {
             if appState.profiles.isEmpty {
                 ServerSetupView(isModal: false)
             } else {
-                TabView {
+                TabView(selection: $appState.selectedTab) {
                     ConversationsListView()
                         .tabItem {
                             Label("Chats", systemImage: "bubble.left.and.bubble.right.fill")
                         }
+                        .tag(0)
+
+                    OrchestratorView()
+                        .tabItem {
+                            Label("Orchestrator", systemImage: "cpu.fill")
+                        }
+                        .tag(1)
+
+                    CustomizationsView()
+                        .tabItem {
+                            Label("Custom", systemImage: "puzzlepiece.extension.fill")
+                        }
+                        .tag(2)
 
                     SettingsView()
                         .tabItem {
                             Label("Settings", systemImage: "slider.horizontal.3")
                         }
+                        .tag(3)
                 }
                 .tint(AgyTheme.accent)
             }

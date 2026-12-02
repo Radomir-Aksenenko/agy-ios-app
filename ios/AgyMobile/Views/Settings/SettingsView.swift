@@ -6,8 +6,19 @@ struct SettingsView: View {
     @State private var cacheSizeBytes: Int64 = 0
     @State private var defaultCwdDraft = ""
 
+    // Real Antigravity CLI/App settings draft (~/.gemini/antigravity-cli/settings.json)
+    @State private var agyDraft = AntigravitySettings()
+    @State private var agyLoaded = false
+    @State private var isSavingAgy = false
+    @State private var newAllowRule = ""
+    @State private var newDenyRule = ""
+
     private let efforts = ["", "low", "medium", "high", "xhigh", "max"]
     private let modes = ["auto", "accept-edits", "plan"]
+    private let toolPermissions = ["request-review", "proceed-in-sandbox", "always-proceed", "strict"]
+    private let artifactPolicies = ["asks-for-review", "agent-decides", "always-proceed"]
+    private let queuedOptions = ["queue", "send-immediately"]
+    private let pickerOptions = ["none", "grouped"]
 
     var body: some View {
         NavigationStack {
@@ -57,17 +68,119 @@ struct SettingsView: View {
                             Spacer()
                             connectionStatusText
                         }
-                        Button("Test Connection") {
+                        Button("Test Connection & Sync Metadata") {
                             Task {
                                 let ok = await appState.verifyConnection()
-                                appState.showToast(ok ? "Bridge reachable" : "Connection failed")
+                                await appState.refreshAntigravityMetadata()
+                                syncAgyDraft()
+                                appState.showToast(ok ? "Synced with bridge" : "Connection failed")
                             }
                         }
                     }
 
-                    Section("Agent Defaults") {
+                    // Real Antigravity PC Settings (~/.gemini/antigravity-cli/settings.json)
+                    Section {
+                        Picker("Tool Permission Policy", selection: $agyDraft.toolPermission) {
+                            ForEach(toolPermissions, id: \.self) { p in
+                                Text(p).tag(p)
+                            }
+                        }
+
+                        Picker("Artifact Review Policy", selection: $agyDraft.artifactReviewPolicy) {
+                            ForEach(artifactPolicies, id: \.self) { p in
+                                Text(p).tag(p)
+                            }
+                        }
+
+                        Picker("Queued Messages", selection: $agyDraft.queuedMessages) {
+                            ForEach(queuedOptions, id: \.self) { q in
+                                Text(q).tag(q)
+                            }
+                        }
+
+                        Picker("CLI Picker Grouping", selection: $agyDraft.pickerGrouping) {
+                            ForEach(pickerOptions, id: \.self) { g in
+                                Text(g).tag(g)
+                            }
+                        }
+
+                        Toggle("Global Terminal Sandbox", isOn: $agyDraft.sandbox)
+                        Toggle("Desktop Notifications", isOn: $agyDraft.notifications)
+                        Toggle("Disable Slash in Headless", isOn: $agyDraft.disableSlashCommands)
+
+                        Stepper("Prompt History: \(agyDraft.historySize)", value: $agyDraft.historySize, in: 100...10000, step: 500)
+
+                        Button {
+                            Task { await saveAntigravitySettings() }
+                        } label: {
+                            HStack {
+                                Spacer()
+                                if isSavingAgy {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Text("Save to Antigravity PC Settings")
+                                        .fontWeight(.semibold)
+                                }
+                                Spacer()
+                            }
+                        }
+                        .disabled(isSavingAgy)
+                    } header: {
+                        Text("Antigravity PC Settings")
+                    } footer: {
+                        Text("Writes directly to ~/.gemini/antigravity-cli/settings.json on your computer.")
+                    }
+
+                    // Permission Allow / Deny Rules
+                    Section("Permission Allowlist") {
+                        ForEach(agyDraft.permissionAllow, id: \.self) { rule in
+                            Text(rule).font(.caption.monospaced())
+                        }
+                        .onDelete { idxs in
+                            agyDraft.permissionAllow.remove(atOffsets: idxs)
+                        }
+                        HStack {
+                            TextField("e.g. command(git)", text: $newAllowRule)
+                                .font(.caption.monospaced())
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Button("Add") {
+                                let clean = newAllowRule.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !clean.isEmpty {
+                                    agyDraft.permissionAllow.append(clean)
+                                    newAllowRule = ""
+                                }
+                            }
+                            .disabled(newAllowRule.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
+                    }
+
+                    Section("Permission Denylist") {
+                        ForEach(agyDraft.permissionDeny, id: \.self) { rule in
+                            Text(rule).font(.caption.monospaced())
+                        }
+                        .onDelete { idxs in
+                            agyDraft.permissionDeny.remove(atOffsets: idxs)
+                        }
+                        HStack {
+                            TextField("e.g. command(rm -rf)", text: $newDenyRule)
+                                .font(.caption.monospaced())
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Button("Add") {
+                                let clean = newDenyRule.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !clean.isEmpty {
+                                    agyDraft.permissionDeny.append(clean)
+                                    newDenyRule = ""
+                                }
+                            }
+                            .disabled(newDenyRule.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
+                    }
+
+                    Section("Mobile Session Defaults") {
                         if !appState.models.isEmpty {
-                            Picker("Default Model", selection: Binding(
+                            Picker("Default Model / Orchestrator", selection: Binding(
                                 get: { profile.defaultModel },
                                 set: { val in appState.updateActiveProfile { $0.defaultModel = val } }
                             )) {
@@ -96,6 +209,11 @@ struct SettingsView: View {
                             }
                         }
 
+                        Toggle("Sandbox New Sessions", isOn: Binding(
+                            get: { profile.defaultSandbox },
+                            set: { val in appState.updateActiveProfile { $0.defaultSandbox = val } }
+                        ))
+
                         Toggle("Auto-Approve Tool Permissions", isOn: Binding(
                             get: { profile.skipPermissions },
                             set: { val in appState.updateActiveProfile { $0.skipPermissions = val } }
@@ -109,9 +227,6 @@ struct SettingsView: View {
                                 .font(.callout.monospaced())
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
-                                .onSubmit {
-                                    appState.updateActiveProfile { $0.defaultCwd = defaultCwdDraft.trimmingCharacters(in: .whitespacesAndNewlines) }
-                                }
                                 .onChange(of: defaultCwdDraft) { _, newVal in
                                     appState.updateActiveProfile { $0.defaultCwd = newVal.trimmingCharacters(in: .whitespacesAndNewlines) }
                                 }
@@ -149,7 +264,7 @@ struct SettingsView: View {
                     HStack {
                         Text("Version")
                         Spacer()
-                        Text("1.0.0")
+                        Text("2.0.0")
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -161,11 +276,43 @@ struct SettingsView: View {
             .onAppear {
                 cacheSizeBytes = MediaCache.shared.cacheSizeBytes()
                 defaultCwdDraft = appState.activeProfile?.defaultCwd ?? ""
+                syncAgyDraft()
+            }
+            .onChange(of: appState.agySettings) { _, _ in
+                syncAgyDraft()
             }
             .onChange(of: appState.activeProfileID) { _, _ in
                 defaultCwdDraft = appState.activeProfile?.defaultCwd ?? ""
             }
+            .task {
+                if appState.agySettings == nil {
+                    await appState.refreshAntigravityMetadata()
+                    syncAgyDraft()
+                }
+            }
         }
+    }
+
+    private func syncAgyDraft() {
+        if let s = appState.agySettings {
+            agyDraft = s
+            agyLoaded = true
+        }
+    }
+
+    private func saveAntigravitySettings() async {
+        guard let client = appState.apiClient else { return }
+        isSavingAgy = true
+        do {
+            let saved = try await client.updateAntigravitySettings(agyDraft)
+            appState.agySettings = saved
+            agyDraft = saved
+            AgyTheme.hapticSuccess()
+            appState.showToast("Antigravity PC settings saved")
+        } catch {
+            appState.showToast(error.localizedDescription)
+        }
+        isSavingAgy = false
     }
 
     @ViewBuilder

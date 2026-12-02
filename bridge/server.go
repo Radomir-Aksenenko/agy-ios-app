@@ -8,6 +8,7 @@ import (
 	"html/template"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -16,12 +17,13 @@ import (
 )
 
 type ServerOptions struct {
-	BrainDir   string
-	AgyBinary  string
-	Token      string
-	DefaultCwd string
-	Version    string
-	StatePath  string
+	BrainDir     string
+	AgyBinary    string
+	Token        string
+	DefaultCwd   string
+	Version      string
+	StatePath    string
+	SettingsPath string
 }
 
 type BridgeServer struct {
@@ -78,6 +80,15 @@ func (s *BridgeServer) Handler() http.Handler {
 	mux.HandleFunc("/pair", s.handlePairPage)
 	mux.HandleFunc("/api/v1/health", s.requireAuth(s.handleHealth))
 	mux.HandleFunc("/api/v1/models", s.requireAuth(s.handleModels))
+	mux.HandleFunc("/api/v1/settings", s.requireAuth(s.handleSettings))
+	mux.HandleFunc("/api/v1/customizations", s.requireAuth(s.handleCustomizations))
+	mux.HandleFunc("/api/v1/skills/content", s.requireAuth(s.handleSkillContent))
+	mux.HandleFunc("/api/v1/rules/global", s.requireAuth(s.handleGlobalRules))
+	mux.HandleFunc("/api/v1/mcp/", s.requireAuth(s.handleMCPSubroutes))
+	mux.HandleFunc("/api/v1/plugins/", s.requireAuth(s.handlePluginSubroutes))
+	mux.HandleFunc("/api/v1/search", s.requireAuth(s.handleSearch))
+	mux.HandleFunc("/api/v1/fs/list", s.requireAuth(s.handleWorkspaceListFiles))
+	mux.HandleFunc("/api/v1/fs/file", s.requireAuth(s.handleWorkspaceReadFile))
 	mux.HandleFunc("/api/v1/workspace", s.requireAuth(s.handleWorkspace))
 	mux.HandleFunc("/api/v1/projects", s.requireAuth(s.handleProjects))
 	mux.HandleFunc("/api/v1/projects/", s.requireAuth(s.handleProjectSubroutes))
@@ -366,6 +377,30 @@ func (s *BridgeServer) handleConversationSubroutes(w http.ResponseWriter, r *htt
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"updated": convID})
 
+	case "subagents":
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		subs, err := s.listSubagents(convID)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"subagents": subs})
+
+	case "compact":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		msg, err := s.compactConversation(r.Context(), convID)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"compacted": convID, "output": msg})
+
 	default:
 		writeJSONError(w, http.StatusNotFound, "unknown conversation endpoint")
 	}
@@ -389,6 +424,147 @@ func (s *BridgeServer) handleDeleteConversation(w http.ResponseWriter, r *http.R
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": convID})
+}
+
+func (s *BridgeServer) handleSettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		st, err := s.readAntigravitySettings()
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	case http.MethodPut, http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, 512<<10)
+		var patch map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+			return
+		}
+		st, err := s.writeAntigravitySettings(patch)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	default:
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *BridgeServer) handleCustomizations(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.loadCustomizations(r.Context()))
+}
+
+func (s *BridgeServer) handleSkillContent(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	content, err := s.readSkillContent(r.URL.Query().Get("path"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"content": content})
+}
+
+func (s *BridgeServer) handleGlobalRules(w http.ResponseWriter, r *http.Request) {
+	rp := s.globalRulesPath()
+	if rp == "" {
+		writeJSONError(w, http.StatusInternalServerError, "cannot resolve global rules path")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		raw, err := os.ReadFile(rp)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]string{"content": "", "path": rp})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"content": string(raw), "path": rp})
+	case http.MethodPut, http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, 512<<10)
+		var body struct {
+			Content string `json:"content"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+			return
+		}
+		if err := os.MkdirAll(filepath.Dir(rp), 0o700); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if err := os.WriteFile(rp, []byte(body.Content), 0o600); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"saved": rp})
+	default:
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *BridgeServer) handleMCPSubroutes(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/mcp/")
+	parts := strings.Split(rest, "/")
+	if len(parts) == 2 && parts[1] == "toggle" && r.Method == http.MethodPost {
+		var body struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+			return
+		}
+		if err := s.toggleMCP(r.Context(), parts[0], body.Enabled); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"name": parts[0], "enabled": body.Enabled})
+		return
+	}
+	writeJSONError(w, http.StatusNotFound, "unknown mcp endpoint")
+}
+
+func (s *BridgeServer) handlePluginSubroutes(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/plugins/")
+	parts := strings.Split(rest, "/")
+	if len(parts) == 2 && parts[1] == "toggle" && r.Method == http.MethodPost {
+		var body struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+			return
+		}
+		if err := s.togglePlugin(r.Context(), parts[0], body.Enabled); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"name": parts[0], "enabled": body.Enabled})
+		return
+	}
+	writeJSONError(w, http.StatusNotFound, "unknown plugin endpoint")
+}
+
+func (s *BridgeServer) handleSearch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	q := r.URL.Query().Get("q")
+	hits, err := s.searchConversationsFTS(q, 30)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"hits": hits})
 }
 
 func (s *BridgeServer) handleRunSubroutes(w http.ResponseWriter, r *http.Request) {

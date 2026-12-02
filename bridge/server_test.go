@@ -39,9 +39,11 @@ func TestBridgeSecurityAndTranscript(t *testing.T) {
 	}
 
 	srv := NewBridgeServer(ServerOptions{
-		BrainDir:  brain,
-		Token:     "test-secret-token-1234567890",
-		StatePath: filepath.Join(t.TempDir(), "state.json"),
+		BrainDir:     brain,
+		Token:        "test-secret-token-1234567890",
+		DefaultCwd:   brain,
+		StatePath:    filepath.Join(t.TempDir(), "state.json"),
+		SettingsPath: filepath.Join(t.TempDir(), "settings.json"),
 	})
 	h := srv.Handler()
 
@@ -172,5 +174,27 @@ func TestBridgeSecurityAndTranscript(t *testing.T) {
 	}
 	if len(snap.Projects) < 2 || len(snap.Conversations) != 1 {
 		t.Fatalf("unexpected snapshot: projects=%d convs=%d", len(snap.Projects), len(snap.Conversations))
+	}
+
+	// 8. Real settings read/write round-trip
+	putReq := httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"model":"gemini-pro-orchestrator-neon","effort":"medium","toolPermission":"proceed-in-sandbox","sandbox":true}`))
+	putReq.Header.Set("Authorization", "Bearer test-secret-token-1234567890")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, putReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 settings put, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var st AntigravitySettings
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Model != "gemini-pro-orchestrator-neon" || st.Effort != "medium" || !st.Sandbox {
+		t.Fatalf("unexpected settings: %+v", st)
+	}
+
+	// 9. Secret redaction for MCP commands
+	red := redactSecrets("npx mcp-remote https://x --header X-Goog-Api-Key: SUPER_SECRET_123")
+	if strings.Contains(red, "SUPER_SECRET_123") {
+		t.Fatalf("secret leaked in MCP detail: %s", red)
 	}
 }

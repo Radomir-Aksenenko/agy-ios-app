@@ -30,19 +30,25 @@ struct ChatStreamPayload: Encodable, Sendable {
     let newProject: Bool
     let prompt: String
     let model: String?
+    let agent: String?
     let effort: String?
     let mode: String?
     let cwd: String?
+    let sandbox: Bool
     let skipPermissions: Bool
+    let disableSlashCommands: Bool
+    let printTimeout: String?
     let attachmentPaths: [String]
 
     enum CodingKeys: String, CodingKey {
-        case prompt, model, effort, mode, cwd
+        case prompt, model, agent, effort, mode, cwd, sandbox
         case conversationID = "conversation_id"
         case projectID = "project_id"
         case workspacePaths = "workspace_paths"
         case newProject = "new_project"
         case skipPermissions = "skip_permissions"
+        case disableSlashCommands = "disable_slash_commands"
+        case printTimeout = "print_timeout"
         case attachmentPaths = "attachment_paths"
     }
 }
@@ -136,6 +142,129 @@ final class AgyAPIClient: Sendable {
         let req = try makeRequest(path: "/api/v1/models", contentType: nil)
         let (data, resp) = try await session.data(for: req)
         return try decodeResponse(data, resp, as: ModelsResponse.self).models
+    }
+
+    func fetchAntigravitySettings() async throws -> AntigravitySettings {
+        let req = try makeRequest(path: "/api/v1/settings", contentType: nil)
+        let (data, resp) = try await session.data(for: req)
+        return try decodeResponse(data, resp, as: AntigravitySettings.self)
+    }
+
+    func updateAntigravitySettings(_ settings: AntigravitySettings) async throws -> AntigravitySettings {
+        let body = try JSONEncoder().encode(settings)
+        let req = try makeRequest(path: "/api/v1/settings", method: "PUT", body: body)
+        let (data, resp) = try await session.data(for: req)
+        return try decodeResponse(data, resp, as: AntigravitySettings.self)
+    }
+
+    func fetchCustomizations() async throws -> CustomizationsResponse {
+        let req = try makeRequest(path: "/api/v1/customizations", contentType: nil)
+        let (data, resp) = try await session.data(for: req)
+        return try decodeResponse(data, resp, as: CustomizationsResponse.self)
+    }
+
+    func fetchSkillContent(path: String) async throws -> String {
+        let req = try makeRequest(
+            path: "/api/v1/skills/content",
+            queryItems: [URLQueryItem(name: "path", value: path)],
+            contentType: nil
+        )
+        let (data, resp) = try await session.data(for: req)
+        return try decodeResponse(data, resp, as: SkillContentResponse.self).content
+    }
+
+    func saveGlobalRules(_ content: String) async throws {
+        let body = try JSONEncoder().encode(["content": content])
+        let req = try makeRequest(path: "/api/v1/rules/global", method: "PUT", body: body)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw APIError.transportError("No HTTP response")
+        }
+        if http.statusCode == 401 { throw APIError.unauthorized }
+        if !(200..<300).contains(http.statusCode) {
+            let errObj = try? JSONDecoder().decode([String: String].self, from: data)
+            throw APIError.serverError(http.statusCode, errObj?["error"] ?? "Failed to save rules")
+        }
+    }
+
+    func toggleMCP(name: String, enabled: Bool) async throws {
+        let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+        let body = try JSONEncoder().encode(["enabled": enabled])
+        let req = try makeRequest(path: "/api/v1/mcp/\(encoded)/toggle", method: "POST", body: body)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw APIError.transportError("No HTTP response")
+        }
+        if http.statusCode == 401 { throw APIError.unauthorized }
+        if !(200..<300).contains(http.statusCode) {
+            let errObj = try? JSONDecoder().decode([String: String].self, from: data)
+            throw APIError.serverError(http.statusCode, errObj?["error"] ?? "MCP toggle failed")
+        }
+    }
+
+    func togglePlugin(name: String, enabled: Bool) async throws {
+        let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+        let body = try JSONEncoder().encode(["enabled": enabled])
+        let req = try makeRequest(path: "/api/v1/plugins/\(encoded)/toggle", method: "POST", body: body)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw APIError.transportError("No HTTP response")
+        }
+        if http.statusCode == 401 { throw APIError.unauthorized }
+        if !(200..<300).contains(http.statusCode) {
+            let errObj = try? JSONDecoder().decode([String: String].self, from: data)
+            throw APIError.serverError(http.statusCode, errObj?["error"] ?? "Plugin toggle failed")
+        }
+    }
+
+    func searchConversations(query: String) async throws -> [SearchHit] {
+        let req = try makeRequest(
+            path: "/api/v1/search",
+            queryItems: [URLQueryItem(name: "q", value: query)],
+            contentType: nil
+        )
+        let (data, resp) = try await session.data(for: req)
+        return try decodeResponse(data, resp, as: SearchResponse.self).hits
+    }
+
+    func fetchSubagents(conversationID: String) async throws -> [ConversationSummary] {
+        let req = try makeRequest(path: "/api/v1/conversations/\(conversationID)/subagents", contentType: nil)
+        let (data, resp) = try await session.data(for: req)
+        return try decodeResponse(data, resp, as: SubagentsResponse.self).subagents
+    }
+
+    func compactConversation(conversationID: String) async throws -> String {
+        let req = try makeRequest(path: "/api/v1/conversations/\(conversationID)/compact", method: "POST", contentType: nil)
+        let (data, resp) = try await session.data(for: req)
+        return try decodeResponse(data, resp, as: CompactResponse.self).output ?? "Compacted"
+    }
+
+    func listWorkspaceFiles(root: String, rel: String = "") async throws -> WorkspaceFilesResponse {
+        var items = [URLQueryItem(name: "root", value: root)]
+        if !rel.isEmpty { items.append(URLQueryItem(name: "rel", value: rel)) }
+        let req = try makeRequest(path: "/api/v1/fs/list", queryItems: items, contentType: nil)
+        let (data, resp) = try await session.data(for: req)
+        return try decodeResponse(data, resp, as: WorkspaceFilesResponse.self)
+    }
+
+    func readWorkspaceFile(root: String, rel: String) async throws -> Data {
+        let req = try makeRequest(
+            path: "/api/v1/fs/file",
+            queryItems: [
+                URLQueryItem(name: "root", value: root),
+                URLQueryItem(name: "rel", value: rel)
+            ],
+            contentType: nil
+        )
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw APIError.transportError("No HTTP response")
+        }
+        if http.statusCode == 401 { throw APIError.unauthorized }
+        guard (200..<300).contains(http.statusCode) else {
+            throw APIError.serverError(http.statusCode, "Unable to read file")
+        }
+        return data
     }
 
     func fetchConversations() async throws -> [ConversationSummary] {

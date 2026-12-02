@@ -15,17 +15,21 @@ import (
 )
 
 type ChatStreamRequest struct {
-	ConversationID  string   `json:"conversation_id,omitempty"`
-	ProjectID       string   `json:"project_id,omitempty"`
-	WorkspacePaths  []string `json:"workspace_paths,omitempty"`
-	NewProject      bool     `json:"new_project,omitempty"`
-	Prompt          string   `json:"prompt"`
-	Model           string   `json:"model,omitempty"`
-	Effort          string   `json:"effort,omitempty"`
-	Mode            string   `json:"mode,omitempty"`
-	Cwd             string   `json:"cwd,omitempty"`
-	SkipPermissions bool     `json:"skip_permissions,omitempty"`
-	AttachmentPaths []string `json:"attachment_paths,omitempty"`
+	ConversationID       string   `json:"conversation_id,omitempty"`
+	ProjectID            string   `json:"project_id,omitempty"`
+	WorkspacePaths       []string `json:"workspace_paths,omitempty"`
+	NewProject           bool     `json:"new_project,omitempty"`
+	Prompt               string   `json:"prompt"`
+	Model                string   `json:"model,omitempty"`
+	Agent                string   `json:"agent,omitempty"`
+	Effort               string   `json:"effort,omitempty"`
+	Mode                 string   `json:"mode,omitempty"`
+	Cwd                  string   `json:"cwd,omitempty"`
+	Sandbox              bool     `json:"sandbox,omitempty"`
+	SkipPermissions      bool     `json:"skip_permissions,omitempty"`
+	DisableSlashCommands bool     `json:"disable_slash_commands,omitempty"`
+	PrintTimeout         string   `json:"print_timeout,omitempty"`
+	AttachmentPaths      []string `json:"attachment_paths,omitempty"`
 }
 
 type activeRun struct {
@@ -179,14 +183,26 @@ func (s *BridgeServer) handleChatStream(w http.ResponseWriter, r *http.Request) 
 	if req.Model != "" && req.Model != "default" {
 		args = append(args, "--model", req.Model)
 	}
+	if req.Agent != "" && req.Agent != "default" {
+		args = append(args, "--agent", req.Agent)
+	}
 	if req.Effort != "" && req.Effort != "default" {
 		args = append(args, "--effort", req.Effort)
 	}
 	if req.Mode != "" && req.Mode != "default" {
 		args = append(args, "--mode", req.Mode)
 	}
+	if req.Sandbox {
+		args = append(args, "--sandbox")
+	}
 	if req.SkipPermissions {
 		args = append(args, "--dangerously-skip-permissions")
+	}
+	if req.DisableSlashCommands {
+		args = append(args, "--disable-slash-commands")
+	}
+	if req.PrintTimeout != "" && req.PrintTimeout != "0s" {
+		args = append(args, "--print-timeout", req.PrintTimeout)
 	}
 
 	runCtx, cancel := context.WithCancel(r.Context())

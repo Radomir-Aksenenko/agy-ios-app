@@ -6,6 +6,7 @@ final class ChatViewModel: ObservableObject {
     @Published var title: String
     @Published var messages: [ChatMessage] = []
     @Published var media: [MediaItem] = []
+    @Published var subagents: [ConversationSummary] = []
     @Published var isLoading: Bool = false
     @Published var isStreaming: Bool = false
     @Published var isUploading: Bool = false
@@ -14,9 +15,13 @@ final class ChatViewModel: ObservableObject {
     @Published var errorMessage: String?
 
     @Published var selectedModel: String = ""
+    @Published var selectedAgent: String = ""
     @Published var selectedEffort: String = ""
     @Published var selectedMode: String = "auto"
+    @Published var sandbox: Bool = false
     @Published var skipPermissions: Bool = false
+    @Published var disableSlashCommands: Bool = false
+    @Published var printTimeout: String = "0s"
     @Published var cwd: String = ""
     @Published var projectID: String?
     @Published var projectName: String?
@@ -29,9 +34,13 @@ final class ChatViewModel: ObservableObject {
         self.conversationID = conversation?.id
         self.title = conversation?.displayTitle ?? (project.map { "New · \($0.name)" } ?? "New Chat")
         self.selectedModel = profile?.defaultModel ?? ""
+        self.selectedAgent = profile?.defaultAgent ?? ""
         self.selectedEffort = profile?.defaultEffort ?? ""
         self.selectedMode = profile?.defaultMode ?? "auto"
+        self.sandbox = profile?.defaultSandbox ?? false
         self.skipPermissions = profile?.skipPermissions ?? false
+        self.disableSlashCommands = profile?.disableSlashCommands ?? false
+        self.printTimeout = profile?.printTimeout ?? "0s"
         self.projectID = conversation?.projectID ?? project?.id
         self.projectName = conversation?.projectName ?? project?.name
         self.workspacePaths = conversation?.workspacePaths ?? project?.workspacePaths ?? []
@@ -41,6 +50,20 @@ final class ChatViewModel: ObservableObject {
     deinit {
         streamTask?.cancel()
         watchTask?.cancel()
+    }
+
+    var isOrchestratorModel: Bool {
+        selectedModel.lowercased().contains("orchestrator")
+    }
+
+    var totalTokenUsage: (input: Int, output: Int, cache: Int) {
+        messages.reduce((0, 0, 0)) { acc, msg in
+            (
+                acc.0 + (msg.usage?.inputTokens ?? 0),
+                acc.1 + (msg.usage?.outputTokens ?? 0),
+                acc.2 + (msg.usage?.cacheReadTokens ?? 0)
+            )
+        }
     }
 
     func load(client: AgyAPIClient?) async {
@@ -53,6 +76,9 @@ final class ChatViewModel: ObservableObject {
             media = tr.media
             if let t = tr.title, !t.isEmpty, title == "New Chat" || title == "Untitled Conversation" {
                 title = t
+            }
+            if let subs = try? await client.fetchSubagents(conversationID: convID) {
+                subagents = subs
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -101,6 +127,31 @@ final class ChatViewModel: ObservableObject {
         pendingAttachments.removeAll { $0.id == item.id }
     }
 
+    func renameConversation(to newTitle: String, client: AgyAPIClient?) async {
+        let clean = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, let client, let convID = conversationID else { return }
+        do {
+            try await client.updateConversationMeta(conversationID: convID, title: clean)
+            title = clean
+            AgyTheme.hapticSuccess()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func compact(client: AgyAPIClient?) async -> String? {
+        guard let client, let convID = conversationID else { return nil }
+        do {
+            let out = try await client.compactConversation(conversationID: convID)
+            AgyTheme.hapticSuccess()
+            await load(client: client)
+            return out
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
     func send(prompt rawPrompt: String, client: AgyAPIClient?, onConversationCreated: ((String) -> Void)? = nil) {
         guard let client else { return }
         let trimmed = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -146,10 +197,14 @@ final class ChatViewModel: ObservableObject {
             newProject: false,
             prompt: trimmed,
             model: selectedModel.isEmpty ? nil : selectedModel,
+            agent: (selectedAgent.isEmpty || selectedAgent == "default") ? nil : selectedAgent,
             effort: selectedEffort.isEmpty ? nil : selectedEffort,
             mode: selectedMode.isEmpty ? nil : selectedMode,
             cwd: cwd.isEmpty ? nil : cwd,
+            sandbox: sandbox,
             skipPermissions: skipPermissions,
+            disableSlashCommands: disableSlashCommands,
+            printTimeout: printTimeout == "0s" ? nil : printTimeout,
             attachmentPaths: attachments.map(\.absolutePath)
         )
 
@@ -177,7 +232,6 @@ final class ChatViewModel: ObservableObject {
             self.isStreaming = false
             self.activeRunID = nil
 
-            // Refresh transcript & newly generated media/artifacts from bridge disk after turn finishes.
             if self.conversationID != nil {
                 await self.load(client: client)
                 self.startWatching(client: client)

@@ -95,7 +95,11 @@ struct ConversationsListView: View {
                         profile: appState.activeProfile,
                         initialPrompt: draft.prompt.isEmpty ? nil : draft.prompt,
                         overrideModel: draft.model,
+                        overrideAgent: draft.agent,
                         overrideEffort: draft.effort,
+                        overrideMode: draft.mode,
+                        overrideSandbox: draft.sandbox,
+                        overrideSkipPermissions: draft.skipPermissions,
                         overrideCwd: draft.cwd,
                         onConversationCreated: { _ in
                             Task { await viewModel.refresh(client: appState.apiClient) }
@@ -149,6 +153,16 @@ struct ConversationsListView: View {
             }
             .task(id: appState.activeProfileID) {
                 await viewModel.refresh(client: appState.apiClient)
+                appState.projects = viewModel.projects
+            }
+            .onChange(of: viewModel.projects) { _, newProjects in
+                appState.projects = newProjects
+            }
+            .onChange(of: appState.pendingLaunchDraft) { _, draft in
+                if let draft {
+                    appState.pendingLaunchDraft = nil
+                    navigationPath.append(.new(draft))
+                }
             }
             .onChange(of: viewModel.includeArchived) { _, _ in
                 Task { await viewModel.refresh(client: appState.apiClient) }
@@ -312,12 +326,17 @@ struct ConversationsListView: View {
     }
 
     private func startQuickChat(in project: ProjectSummary?) {
+        let p = appState.activeProfile
         let draft = NewChatDraft(
             project: project,
             prompt: "",
-            model: appState.activeProfile?.defaultModel ?? "",
-            effort: appState.activeProfile?.defaultEffort ?? "",
-            cwd: project?.primaryWorkspace ?? appState.activeProfile?.defaultCwd ?? ""
+            model: p?.defaultModel ?? "",
+            agent: p?.defaultAgent ?? "",
+            effort: p?.defaultEffort ?? "",
+            mode: p?.defaultMode ?? "auto",
+            sandbox: p?.defaultSandbox ?? false,
+            skipPermissions: p?.skipPermissions ?? false,
+            cwd: project?.primaryWorkspace ?? p?.defaultCwd ?? ""
         )
         navigationPath.append(.new(draft))
     }

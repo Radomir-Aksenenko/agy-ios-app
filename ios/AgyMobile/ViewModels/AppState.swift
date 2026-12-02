@@ -35,10 +35,15 @@ final class AppState: ObservableObject {
     @Published var activeProfileID: UUID?
     @Published var connectionState: ConnectionState = .disconnected
     @Published var models: [ModelInfo] = []
+    @Published var projects: [ProjectSummary] = []
+    @Published var customizations: CustomizationsResponse?
+    @Published var agySettings: AntigravitySettings?
     @Published var pinnedConversationIDs: Set<String> = []
     @Published var appearance: AppAppearance = .system
     @Published var showPairingSheet: Bool = false
     @Published var toastMessage: String?
+    @Published var selectedTab: Int = 0
+    @Published var pendingLaunchDraft: NewChatDraft?
 
     private let profilesKey = "agymobile.profiles.v1"
     private let activeIDKey = "agymobile.activeProfileID.v1"
@@ -185,6 +190,9 @@ final class AppState: ObservableObject {
                     updateActiveProfile { $0.defaultModel = fetched[0].id }
                 }
             }
+            Task { [weak self] in
+                await self?.refreshAntigravityMetadata()
+            }
             return true
         } catch {
             connectionState = .failed(error.localizedDescription)
@@ -200,5 +208,22 @@ final class AppState: ObservableObject {
                 toastMessage = nil
             }
         }
+    }
+
+    func refreshAntigravityMetadata() async {
+        guard let client = apiClient else { return }
+        async let fetchedSettings = try? client.fetchAntigravitySettings()
+        async let fetchedCustom = try? client.fetchCustomizations()
+        if let s = await fetchedSettings {
+            agySettings = s
+        }
+        if let c = await fetchedCustom {
+            customizations = c
+        }
+    }
+
+    func launchChat(draft: NewChatDraft) {
+        pendingLaunchDraft = draft
+        selectedTab = 0
     }
 }
