@@ -137,8 +137,18 @@ func TestBridgeSecurityAndTranscript(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &up); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(up.Name, "..") || !strings.HasPrefix(up.RelativePath, "uploads/") {
+	if strings.Contains(up.Name, "..") || !strings.HasPrefix(up.RelativePath, ".user_uploaded/") {
 		t.Fatalf("unexpected upload response: %+v", up)
+	}
+
+	// 6b. Unwrapping <USER_REQUEST> / <ADDITIONAL_METADATA> and hiding <SYSTEM_MESSAGE>
+	clean, sysOnly := cleanUserTranscriptText("<USER_REQUEST>\nПривет!\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-02.\n</ADDITIONAL_METADATA>")
+	if sysOnly || clean != "Привет!" {
+		t.Fatalf("expected clean 'Привет!', got %q (sysOnly=%v)", clean, sysOnly)
+	}
+	_, sysOnly2 := cleanUserTranscriptText("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n<SYSTEM_MESSAGE>done</SYSTEM_MESSAGE>")
+	if !sysOnly2 {
+		t.Fatalf("expected system-only message to be filtered")
 	}
 
 	// 7. Create & duplicate custom project + workspace snapshot

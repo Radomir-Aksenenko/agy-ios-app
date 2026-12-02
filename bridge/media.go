@@ -64,6 +64,10 @@ func classifyMediaKind(ext string) (kind string, mimeType string) {
 	}
 }
 
+func isAllowedBrainSubdir(name string) bool {
+	return name == ".user_uploaded"
+}
+
 func countConversationMedia(convDir string) int {
 	entries, err := os.ReadDir(convDir)
 	if err != nil {
@@ -72,11 +76,11 @@ func countConversationMedia(convDir string) int {
 	count := 0
 	for _, ent := range entries {
 		name := ent.Name()
-		if strings.HasPrefix(name, ".") {
+		if strings.HasPrefix(name, ".") && !isAllowedBrainSubdir(name) {
 			continue
 		}
 		if ent.IsDir() {
-			if name == "uploads" || name == "scratch" || name == "artifacts" || name == "media" {
+			if name == ".user_uploaded" || name == "uploads" || name == "scratch" || name == "artifacts" || name == "media" {
 				if sub, serr := os.ReadDir(filepath.Join(convDir, name)); serr == nil {
 					for _, se := range sub {
 						if !se.IsDir() && !strings.HasPrefix(se.Name(), ".") && !strings.HasSuffix(se.Name(), ".metadata.json") {
@@ -108,7 +112,10 @@ func scanConversationMedia(convDir string) []MediaItem {
 		}
 		name := d.Name()
 		if d.IsDir() {
-			if name == ".system_generated" || strings.HasPrefix(name, ".") {
+			if p == convDir {
+				return nil
+			}
+			if name == ".system_generated" || (strings.HasPrefix(name, ".") && !isAllowedBrainSubdir(name)) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -159,9 +166,9 @@ func resolveSafeConvFile(baseDir, relPath string) (string, error) {
 	if filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(os.PathSeparator)) {
 		return "", errors.New("path traversal rejected")
 	}
-	// Block hidden/internal paths like .system_generated
+	// Block hidden/internal paths like .system_generated, while permitting .user_uploaded user attachments.
 	for _, part := range strings.Split(filepath.ToSlash(cleaned), "/") {
-		if strings.HasPrefix(part, ".") {
+		if strings.HasPrefix(part, ".") && !isAllowedBrainSubdir(part) {
 			return "", errors.New("hidden path rejected")
 		}
 	}

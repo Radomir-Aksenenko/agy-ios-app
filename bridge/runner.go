@@ -125,27 +125,30 @@ func (s *BridgeServer) handleChatStream(w http.ResponseWriter, r *http.Request) 
 	}
 
 	promptText := req.Prompt
-	if len(req.AttachmentPaths) > 0 {
-		var validPaths []string
-		for _, p := range req.AttachmentPaths {
-			if abs, err := s.validateUploadedAttachmentPath(p); err == nil {
-				validPaths = append(validPaths, abs)
-			}
+	var validAttachments []string
+	for _, p := range req.AttachmentPaths {
+		if abs, err := s.validateUploadedAttachmentPath(p); err == nil {
+			validAttachments = append(validAttachments, filepath.ToSlash(abs))
 		}
-		if len(validPaths) > 0 {
-			var b strings.Builder
-			if promptText != "" {
-				b.WriteString(promptText)
-				b.WriteString("\n\n")
-			}
-			b.WriteString("[Attached files from mobile client — inspect with read_file if relevant:]\n")
-			for _, vp := range validPaths {
+	}
+	if len(validAttachments) > 0 || !strings.HasPrefix(promptText, "/") {
+		var b strings.Builder
+		b.WriteString("<USER_REQUEST>\n")
+		b.WriteString(promptText)
+		b.WriteString("\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: ")
+		b.WriteString(time.Now().Format(time.RFC3339))
+		b.WriteString(".\n")
+		if len(validAttachments) > 0 {
+			b.WriteString(fmt.Sprintf("\nThe user has uploaded %d file(s):\n", len(validAttachments)))
+			for _, vp := range validAttachments {
 				b.WriteString("- ")
 				b.WriteString(vp)
 				b.WriteByte('\n')
 			}
-			promptText = b.String()
+			b.WriteString("Inspect any uploaded images or files with read_file as needed.\n")
 		}
+		b.WriteString("</ADDITIONAL_METADATA>")
+		promptText = b.String()
 	}
 
 	args := []string{"-p", promptText, "--output-format", "stream-json"}

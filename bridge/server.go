@@ -357,8 +357,8 @@ func (s *BridgeServer) handleConversationSubroutes(w http.ResponseWriter, r *htt
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
-		dest := filepath.Join(s.opts.BrainDir, convID, "uploads")
-		s.handleUploadToDir(w, r, dest, "uploads")
+		dest := filepath.Join(s.opts.BrainDir, convID, ".user_uploaded")
+		s.handleUploadToDir(w, r, dest, ".user_uploaded")
 
 	case "meta":
 		if r.Method != http.MethodPost {

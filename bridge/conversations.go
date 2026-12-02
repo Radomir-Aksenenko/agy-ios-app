@@ -15,9 +15,48 @@ import (
 )
 
 var (
-	uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	convRowRe   = regexp.MustCompile(`^([0-9a-fA-F-]{36})\s+([0-9.]+\s+[KMGTP]?B)\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+(\S+)\s*(.*)$`)
+	uuidPattern          = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	convRowRe            = regexp.MustCompile(`^([0-9a-fA-F-]{36})\s+([0-9.]+\s+[KMGTP]?B)\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+(\S+)\s*(.*)$`)
+	userRequestTagRe     = regexp.MustCompile(`(?s)<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>`)
+	additionalMetaTagRe  = regexp.MustCompile(`(?s)<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>`)
+	settingsChangeTagRe  = regexp.MustCompile(`(?s)<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>`)
+	systemMessageTagRe   = regexp.MustCompile(`(?s)<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>`)
+	mobileAttachFooterRe = regexp.MustCompile(`(?s)\n*\[Attached files from mobile client[^\]]*\].*$`)
 )
+
+func cleanUserTranscriptText(raw string) (display string, isSystemOnly bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", true
+	}
+	// If there is a <USER_REQUEST> wrapper, extract the real user message inside it.
+	if m := userRequestTagRe.FindStringSubmatch(trimmed); len(m) == 2 {
+		inner := strings.TrimSpace(m[1])
+		// Strip nested metadata blocks if user pasted or forwarded an envelope.
+		inner = additionalMetaTagRe.ReplaceAllString(inner, "")
+		inner = settingsChangeTagRe.ReplaceAllString(inner, "")
+		inner = mobileAttachFooterRe.ReplaceAllString(inner, "")
+		return strings.TrimSpace(inner), false
+	}
+	// Hide pure internal system messages (e.g. background task completion wakeups).
+	if strings.Contains(trimmed, "<SYSTEM_MESSAGE>") {
+		stripped := strings.ReplaceAll(trimmed, "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.", "")
+		stripped = systemMessageTagRe.ReplaceAllString(stripped, "")
+		stripped = strings.TrimSpace(stripped)
+		if stripped == "" {
+			return "", true
+		}
+		trimmed = stripped
+	}
+	cleaned := additionalMetaTagRe.ReplaceAllString(trimmed, "")
+	cleaned = settingsChangeTagRe.ReplaceAllString(cleaned, "")
+	cleaned = mobileAttachFooterRe.ReplaceAllString(cleaned, "")
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" {
+		return "", false
+	}
+	return cleaned, false
+}
 
 type ConversationSummary struct {
 	ID                   string   `json:"id"`
@@ -258,7 +297,11 @@ func inferTitleFromTranscript(convDir string) string {
 			continue
 		}
 		if entry.Type == "USER_INPUT" && strings.TrimSpace(entry.Content) != "" {
-			line := strings.TrimSpace(strings.ReplaceAll(entry.Content, "\n", " "))
+			clean, sysOnly := cleanUserTranscriptText(entry.Content)
+			if sysOnly || clean == "" {
+				continue
+			}
+			line := strings.TrimSpace(strings.ReplaceAll(clean, "\n", " "))
 			r := []rune(line)
 			if len(r) > 72 {
 				return string(r[:72]) + "..."
@@ -341,13 +384,24 @@ func (s *BridgeServer) readTranscript(convID string) (*TranscriptResponse, error
 	for _, e := range entries {
 		switch {
 		case e.Type == "USER_INPUT" || e.Source == "USER_EXPLICIT":
-			flushAssistant()
-			content := strings.TrimSpace(e.Content)
-			if content == "" {
+			rawContent := strings.TrimSpace(e.Content)
+			if rawContent == "" {
 				continue
 			}
+			displayContent, isSystemOnly := cleanUserTranscriptText(rawContent)
+			if isSystemOnly {
+				continue
+			}
+			flushAssistant()
+			matchedMedia := matchMentionedMedia(rawContent, media)
+			if displayContent == "" && len(matchedMedia) == 0 {
+				continue
+			}
+			if displayContent == "" && len(matchedMedia) > 0 {
+				displayContent = fmt.Sprintf("Attached %d file(s)", len(matchedMedia))
+			}
 			if resp.Title == "" {
-				r := []rune(strings.ReplaceAll(content, "\n", " "))
+				r := []rune(strings.ReplaceAll(displayContent, "\n", " "))
 				if len(r) > 72 {
 					resp.Title = string(r[:72]) + "..."
 				} else {
@@ -357,10 +411,10 @@ func (s *BridgeServer) readTranscript(convID string) (*TranscriptResponse, error
 			messages = append(messages, ChatMessage{
 				ID:        fmt.Sprintf("%s-step-%d", convID, e.StepIndex),
 				Role:      "user",
-				Content:   content,
+				Content:   displayContent,
 				CreatedAt: e.CreatedAt,
 				StepIndex: e.StepIndex,
-				MediaRefs: matchMentionedMedia(content, media),
+				MediaRefs: matchedMedia,
 			})
 
 		case e.Type == "PLANNER_RESPONSE":
