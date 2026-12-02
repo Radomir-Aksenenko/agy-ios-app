@@ -119,14 +119,26 @@ final class AgyAPIClient: Sendable {
         }
         guard (200..<300).contains(http.statusCode) else {
             let errObj = try? JSONDecoder().decode([String: String].self, from: data)
-            let msg = errObj?["error"] ?? String(data: data, encoding: .utf8) ?? ""
-            throw APIError.serverError(http.statusCode, msg)
+            let rawText = errObj?["error"] ?? String(data: data, encoding: .utf8) ?? ""
+            throw APIError.serverError(http.statusCode, Self.cleanServerErrorMessage(rawText, statusCode: http.statusCode))
         }
         do {
             return try JSONDecoder().decode(T.self, from: data)
         } catch {
             throw APIError.decodingError(error.localizedDescription)
         }
+    }
+
+    private static func cleanServerErrorMessage(_ raw: String, statusCode: Int) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("<!doctype html") || lower.hasPrefix("<html") {
+            if statusCode == 502 || statusCode == 503 || statusCode == 521 || statusCode == 522 || statusCode == 530 {
+                return "Bridge temporarily unreachable (HTTP \(statusCode)). Check that agy-bridge is running on your PC."
+            }
+            return "Upstream proxy returned HTTP \(statusCode)."
+        }
+        return trimmed
     }
 
     func health() async throws -> (HealthResponse, Int) {

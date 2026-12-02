@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ChatView: View {
     @EnvironmentObject private var appState: AppState
+    @EnvironmentObject private var notificationManager: NotificationManager
     @StateObject private var viewModel: ChatViewModel
 
     @State private var draftText = ""
@@ -154,7 +155,23 @@ struct ChatView: View {
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if viewModel.conversationID != nil {
+                if let convID = viewModel.conversationID {
+                    let armed = notificationManager.isArmed(convID)
+                    Button {
+                        Task {
+                            let nowArmed = await notificationManager.toggleArmed(
+                                conversationID: convID,
+                                title: viewModel.title,
+                                client: appState.apiClient
+                            )
+                            AgyTheme.hapticLight()
+                            appState.showToast(nowArmed ? "Alert set for when this chat finishes" : "Completion alert disabled")
+                        }
+                    } label: {
+                        Image(systemName: armed ? "bell.badge.fill" : "bell")
+                            .foregroundStyle(armed ? AgyTheme.accent : .primary)
+                    }
+
                     Button {
                         showMediaSheet = true
                     } label: {

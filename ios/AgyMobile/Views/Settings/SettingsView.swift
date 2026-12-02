@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var appState: AppState
+    @EnvironmentObject private var notificationManager: NotificationManager
     @State private var showAddServer = false
     @State private var cacheSizeBytes: Int64 = 0
     @State private var defaultCwdDraft = ""
@@ -230,6 +231,21 @@ struct SettingsView: View {
                                 .onChange(of: defaultCwdDraft) { _, newVal in
                                     appState.updateActiveProfile { $0.defaultCwd = newVal.trimmingCharacters(in: .whitespacesAndNewlines) }
                                 }
+                        }
+                    }
+                }
+
+                Section("Notifications") {
+                    Toggle("Notify When Chat Finishes", isOn: $notificationManager.notificationsEnabled)
+                        .onChange(of: notificationManager.notificationsEnabled) { _, on in
+                            if on {
+                                Task { _ = await notificationManager.requestPermissionIfNeeded() }
+                            }
+                        }
+
+                    Button("Send Test Notification") {
+                        Task {
+                            await notificationManager.sendTestNotification()
                         }
                     }
                 }

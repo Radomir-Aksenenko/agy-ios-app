@@ -86,6 +86,7 @@ final class ChatViewModel: ObservableObject {
         if messages.isEmpty { isLoading = true }
         errorMessage = nil
         do {
+            let wasRemoteRunning = isRemoteRunning
             let tr = try await client.fetchTranscript(conversationID: convID)
             messages = tr.messages
             media = tr.media
@@ -96,6 +97,18 @@ final class ChatViewModel: ObservableObject {
                     workingStatus = (tr.workingStatus?.isEmpty == false) ? tr.workingStatus! : "Working..."
                     if workingStartedAt == nil { workingStartedAt = Date() }
                 } else {
+                    if wasRemoteRunning && (NotificationManager.shared.notificationsEnabled || NotificationManager.shared.isArmed(convID)) {
+                        let reply = tr.messages.last(where: { !$0.isUser })?.content ?? "Task completed."
+                        Task {
+                            await NotificationManager.shared.notifyCompletion(
+                                conversationID: convID,
+                                title: self.title,
+                                preview: reply,
+                                isError: false
+                            )
+                            NotificationManager.shared.disarm(conversationID: convID)
+                        }
+                    }
                     workingStatus = ""
                     workingStartedAt = nil
                 }
@@ -230,6 +243,8 @@ final class ChatViewModel: ObservableObject {
         isStreaming = true
         workingStatus = "Working..."
         workingStartedAt = Date()
+        NotificationManager.shared.beginBackgroundGracePeriod()
+        Task { _ = await NotificationManager.shared.requestPermissionIfNeeded() }
 
         let payload = ChatStreamPayload(
             conversationID: conversationID,
@@ -252,12 +267,14 @@ final class ChatViewModel: ObservableObject {
         streamTask?.cancel()
         streamTask = Task { [weak self] in
             guard let self else { return }
+            var streamFailed = false
             do {
                 for try await ev in client.streamChat(payload: payload) {
                     if Task.isCancelled { break }
                     self.applyStreamEvent(ev, assistantID: assistantID, onConversationCreated: onConversationCreated)
                 }
             } catch {
+                streamFailed = true
                 self.errorMessage = error.localizedDescription
                 if let idx = self.messages.firstIndex(where: { $0.id == assistantID }) {
                     self.messages[idx].isStreaming = false
@@ -267,6 +284,7 @@ final class ChatViewModel: ObservableObject {
                 }
             }
 
+            let finalPreview = self.messages.first(where: { $0.id == assistantID })?.content ?? ""
             if let idx = self.messages.firstIndex(where: { $0.id == assistantID }) {
                 self.messages[idx].isStreaming = false
             }
@@ -274,6 +292,18 @@ final class ChatViewModel: ObservableObject {
             self.activeRunID = nil
             self.workingStatus = ""
             self.workingStartedAt = nil
+
+            await NotificationManager.shared.notifyCompletion(
+                conversationID: self.conversationID,
+                title: self.title,
+                preview: streamFailed ? (self.errorMessage ?? "Error") : finalPreview,
+                isError: streamFailed
+            )
+            if let cid = self.conversationID {
+                NotificationManager.shared.disarm(conversationID: cid)
+            } else {
+                NotificationManager.shared.endBackgroundGracePeriod()
+            }
 
             if self.conversationID != nil {
                 await self.load(client: client)
