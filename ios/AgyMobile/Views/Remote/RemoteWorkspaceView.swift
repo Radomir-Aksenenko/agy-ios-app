@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 
 struct RemoteWorkspaceView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var notificationManager: NotificationManager
 
@@ -10,20 +11,21 @@ struct RemoteWorkspaceView: View {
     @AppStorage("agymobile.remote.url") private var savedRemoteURL: String = "https://antigravity.google.com/"
     @AppStorage("agymobile.remote.performanceMode") private var performanceMode: Bool = true
     @AppStorage("agymobile.remote.compactMobile") private var compactMobile: Bool = true
-    @AppStorage("agymobile.remote.zoomPercent") private var zoomPercent: Int = 95
+    @AppStorage("agymobile.remote.zoomPercent.v2") private var zoomPercent: Int = 100
     @AppStorage("agymobile.remote.desktopUA") private var desktopUserAgent: Bool = false
 
-    @State private var isFullscreen = false
+    // Hidden by default for 100% clean edge-to-edge UI; shake the phone to toggle!
+    @State private var showTopBar = false
     @State private var showRemoteSettings = false
     @State private var showBridgeMode = false
 
-    var body: some View {
-        ZStack(alignment: .topTrailing) {
-            VStack(spacing: 0) {
-                if !isFullscreen {
-                    topControlBar
-                }
+    private let charcoalBg = Color(red: 28.0/255.0, green: 29.0/255.0, blue: 31.0/255.0)
 
+    var body: some View {
+        ZStack(alignment: .top) {
+            charcoalBg.ignoresSafeArea()
+
+            VStack(spacing: 0) {
                 if controller.isLoading && controller.estimatedProgress < 1.0 {
                     ProgressView(value: controller.estimatedProgress)
                         .tint(AgyTheme.accent)
@@ -38,25 +40,13 @@ struct RemoteWorkspaceView: View {
                     zoomPercent: zoomPercent,
                     desktopUserAgent: desktopUserAgent
                 )
-                .ignoresSafeArea(edges: isFullscreen ? [.bottom] : [])
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea(edges: .bottom)
             }
 
-            if isFullscreen {
-                Button {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        isFullscreen = false
-                    }
-                    AgyTheme.hapticLight()
-                } label: {
-                    Image(systemName: "arrow.down.right.and.arrow.up.left")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.primary)
-                        .padding(9)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .shadow(radius: 4)
-                }
-                .padding(.top, 8)
-                .padding(.trailing, 12)
+            if showTopBar {
+                topControlBar
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
 
             if let dl = controller.downloadStatus {
@@ -70,10 +60,26 @@ struct RemoteWorkspaceView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 9)
-                    .background(Color.black.opacity(0.82), in: Capsule())
+                    .background(Color.black.opacity(0.84), in: Capsule())
                     .padding(.bottom, 24)
                 }
                 .frame(maxWidth: .infinity)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .agyDeviceDidShake)) { _ in
+            withAnimation(.snappy(duration: 0.22)) {
+                showTopBar.toggle()
+            }
+            AgyTheme.hapticMedium()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background:
+                controller.setSuspendedForBackground(true)
+            case .active:
+                controller.setSuspendedForBackground(false)
+            default:
+                break
             }
         }
         .sheet(isPresented: $controller.showMediaGallery) {
@@ -101,6 +107,7 @@ struct RemoteWorkspaceView: View {
                 },
                 onOpenBridge: {
                     showRemoteSettings = false
+                    showTopBar = false
                     showBridgeMode = true
                 }
             )
@@ -116,28 +123,26 @@ struct RemoteWorkspaceView: View {
     }
 
     private var topControlBar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 6) {
-                Button {
-                    controller.goBack()
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(controller.canGoBack ? .primary : .tertiary)
-                        .frame(width: 30, height: 30)
-                }
-                .disabled(!controller.canGoBack)
-
-                Button {
-                    controller.goForward()
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(controller.canGoForward ? .primary : .tertiary)
-                        .frame(width: 30, height: 30)
-                }
-                .disabled(!controller.canGoForward)
+        HStack(spacing: 8) {
+            Button {
+                controller.goBack()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(controller.canGoBack ? .primary : .tertiary)
+                    .frame(width: 30, height: 30)
             }
+            .disabled(!controller.canGoBack)
+
+            Button {
+                controller.goForward()
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(controller.canGoForward ? .primary : .tertiary)
+                    .frame(width: 30, height: 30)
+            }
+            .disabled(!controller.canGoForward)
 
             Button {
                 showRemoteSettings = true
@@ -147,7 +152,7 @@ struct RemoteWorkspaceView: View {
                         .fill(AgyTheme.success)
                         .frame(width: 7, height: 7)
                     Text(controller.pageTitle)
-                        .font(.subheadline.weight(.semibold))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                 }
@@ -184,20 +189,13 @@ struct RemoteWorkspaceView: View {
 
             Menu {
                 Button {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        isFullscreen = true
-                    }
-                } label: {
-                    Label("Fullscreen Mode", systemImage: "arrow.up.left.and.arrow.down.right")
-                }
-
-                Button {
                     controller.load(savedRemoteURL)
                 } label: {
                     Label("Go to Saved Instance", systemImage: "house")
                 }
 
                 Button {
+                    showTopBar = false
                     showBridgeMode = true
                 } label: {
                     Label("Native Bridge & Quotas", systemImage: "cpu")
@@ -208,20 +206,36 @@ struct RemoteWorkspaceView: View {
                 Button {
                     showRemoteSettings = true
                 } label: {
-                    Label("Remote & Speed Settings", systemImage: "slider.horizontal.3")
+                    Label("Settings & Instance URL", systemImage: "slider.horizontal.3")
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.subheadline.weight(.semibold))
                     .frame(width: 30, height: 30)
             }
+
+            Button {
+                withAnimation(.snappy(duration: 0.2)) {
+                    showTopBar = false
+                }
+                AgyTheme.hapticLight()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+            }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(.bar)
-        .overlay(alignment: .bottom) {
-            Divider()
-        }
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(AgyTheme.border, lineWidth: 0.7)
+        )
+        .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
+        .padding(.horizontal, 10)
+        .padding(.top, 4)
     }
 }
 
@@ -279,18 +293,18 @@ private struct RemoteSettingsSheet: View {
                 } header: {
                     Text("Desktop Remote Control URL")
                 } footer: {
-                    Text("Paste your Antigravity Remote Control link (antigravity.google.com/r/...) to open your PC Desktop instance directly with 100% live sync.")
+                    Text("Shake your iPhone anytime to show or hide the top control bar.")
                 }
 
                 Section {
-                    Toggle("Performance Mode (No Blur Lag)", isOn: $performanceMode)
-                    Toggle("Compact Mobile Layout", isOn: $compactMobile)
-                    Stepper("Page Scale: \(zoomPercent)%", value: $zoomPercent, in: 75...120, step: 5)
+                    Toggle("Battery & Performance Mode", isOn: $performanceMode)
+                    Toggle("Compact Scrollbars", isOn: $compactMobile)
+                    Stepper("Native Page Scale: \(zoomPercent)%", value: $zoomPercent, in: 75...120, step: 5)
                     Toggle("Desktop User-Agent (iPad/Mac View)", isOn: $desktopUserAgent)
                 } header: {
-                    Text("Mobile Speed & Layout")
+                    Text("Speed, Battery & Scale")
                 } footer: {
-                    Text("Performance Mode strips heavy backdrop-blur filters and slow transitions so scrolling and typing stay smooth on iOS.")
+                    Text("Uses native WebKit pageZoom (no white borders), disables heavy backdrop-blurs and data-detector scans, and suspends background media to save battery.")
                 }
 
                 Section("Notifications") {

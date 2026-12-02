@@ -3,6 +3,19 @@ import SwiftUI
 import UIKit
 import WebKit
 
+extension Notification.Name {
+    static let agyDeviceDidShake = Notification.Name("agyDeviceDidShake")
+}
+
+extension UIWindow {
+    open override func motionEnded(_ motion: UIEvent.EventSubtype, with event: UIEvent?) {
+        if motion == .motionShake {
+            NotificationCenter.default.post(name: .agyDeviceDidShake, object: nil)
+        }
+        super.motionEnded(motion, with: event)
+    }
+}
+
 struct ExtractedWebMedia: Identifiable, Hashable {
     let id = UUID()
     let name: String
@@ -48,11 +61,20 @@ final class RemoteWebController: ObservableObject {
         webView?.goForward()
     }
 
+    func setSuspendedForBackground(_ suspended: Bool) {
+        webView?.setAllMediaPlaybackSuspended(suspended, completionHandler: nil)
+        let js = suspended
+            ? "window.__agyBgPaused = true;"
+            : "window.__agyBgPaused = false;"
+        webView?.evaluateJavaScript(js, completionHandler: nil)
+    }
+
     func applyVisualPreferences(performanceMode: Bool, compactMobile: Bool, zoomPercent: Int) {
+        let clampedZoom = max(75, min(125, zoomPercent))
+        webView?.pageZoom = CGFloat(clampedZoom) / 100.0
         let js = Self.buildVisualPreferencesJS(
             performanceMode: performanceMode,
-            compactMobile: compactMobile,
-            zoomPercent: zoomPercent
+            compactMobile: compactMobile
         )
         webView?.evaluateJavaScript(js, completionHandler: nil)
     }
@@ -119,29 +141,28 @@ final class RemoteWebController: ObservableObject {
         await store.removeData(ofTypes: types, for: records)
     }
 
-    static func buildBootstrapScript(performanceMode: Bool, compactMobile: Bool, zoomPercent: Int) -> String {
+    static func buildBootstrapScript(performanceMode: Bool, compactMobile: Bool) -> String {
         let visual = buildVisualPreferencesJS(
             performanceMode: performanceMode,
-            compactMobile: compactMobile,
-            zoomPercent: zoomPercent
+            compactMobile: compactMobile
         )
         return """
         (() => {
           if (window.__agyMobileBootstrapped) return;
           window.__agyMobileBootstrapped = true;
 
-          // Prevent Safari auto-zoom when focusing prompt inputs
+          // Edge-to-edge viewport without Safari auto-zoom on input focus
           const ensureViewport = () => {
             let meta = document.querySelector('meta[name="viewport"]');
             if (!meta) {
               meta = document.createElement('meta');
               meta.name = 'viewport';
-              document.head && document.head.appendChild(meta);
+              (document.head || document.documentElement).appendChild(meta);
             }
             meta.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover';
           };
           if (document.head) ensureViewport();
-          else document.addEventListener('DOMContentLoaded', ensureViewport);
+          else document.addEventListener('DOMContentLoaded', ensureViewport, { once: true });
 
           // Intercept blob: and data: downloads that WKWebView drops silently
           document.addEventListener('click', async (ev) => {
@@ -169,18 +190,20 @@ final class RemoteWebController: ObservableObject {
             } catch (e) {}
           }, true);
 
-          // Watch for agent run completion (Stop button appearing -> disappearing) to trigger iOS notification
+          // Battery-friendly debounced MutationObserver (zero polling when idle!)
           let wasBusy = false;
+          let debounceTimer = null;
           let idleTimer = null;
-          const checkBusy = () => {
-            const stopBtn = document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Cancel" i], button[title*="Stop" i], [data-testid*="stop" i]');
+          const findStop = () => document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Cancel" i], button[title*="Stop" i], [data-testid*="stop" i]');
+          const evaluateBusy = () => {
+            const stopBtn = findStop();
             const busy = Boolean(stopBtn && stopBtn.offsetParent !== null);
             if (busy) {
               wasBusy = true;
               if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
             } else if (wasBusy && !idleTimer) {
               idleTimer = setTimeout(() => {
-                const stillStop = document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Cancel" i], button[title*="Stop" i]');
+                const stillStop = findStop();
                 if (!stillStop || stillStop.offsetParent === null) {
                   wasBusy = false;
                   window.webkit.messageHandlers.agyNotify.postMessage({
@@ -192,32 +215,56 @@ final class RemoteWebController: ObservableObject {
               }, 2200);
             }
           };
-          setInterval(checkBusy, 2000);
+
+          const startObserver = () => {
+            if (!document.body) return;
+            const obs = new MutationObserver(() => {
+              if (window.__agyBgPaused && !wasBusy) return;
+              if (debounceTimer) return;
+              debounceTimer = setTimeout(() => {
+                debounceTimer = null;
+                evaluateBusy();
+              }, 600);
+            });
+            obs.observe(document.body, { childList: true, subtree: true });
+          };
+          if (document.body) startObserver();
+          else document.addEventListener('DOMContentLoaded', startObserver, { once: true });
         })();
         \(visual)
         """
     }
 
-    static func buildVisualPreferencesJS(performanceMode: Bool, compactMobile: Bool, zoomPercent: Int) -> String {
-        let clampedZoom = max(75, min(125, zoomPercent))
-        let zoomRatio = String(format: "%.2f", Double(clampedZoom) / 100.0)
+    static func buildVisualPreferencesJS(performanceMode: Bool, compactMobile: Bool) -> String {
+        // NOTE: Never apply CSS `zoom` on html — it shrinks 100vw/100vh and causes a white border strip on iOS!
         var css = """
-        html, body {
+        html, body, #root, #app {
+          width: 100% !important;
+          max-width: 100vw !important;
+          min-height: 100% !important;
+          margin: 0 !important;
+          background-color: #1c1d1f !important;
           -webkit-text-size-adjust: 100% !important;
           -webkit-tap-highlight-color: transparent !important;
           overscroll-behavior-y: contain;
+          overflow-x: hidden !important;
         }
         input, textarea, [contenteditable="true"] {
           font-size: 16px !important;
         }
+        button, a, [role="button"] {
+          touch-action: manipulation;
+        }
         """
 
         if performanceMode {
+            // Strip GPU-heavy blurs, smooth-scroll jank, and expensive shadows to save battery & stay 60/120fps
             css += """
             *, *::before, *::after {
               backdrop-filter: none !important;
               -webkit-backdrop-filter: none !important;
-              transition-duration: 0.08s !important;
+              scroll-behavior: auto !important;
+              transition-duration: 0.06s !important;
             }
             pre, code, [class*="scroll"], [class*="Scroll"] {
               -webkit-overflow-scrolling: touch !important;
@@ -227,15 +274,9 @@ final class RemoteWebController: ObservableObject {
 
         if compactMobile {
             css += """
-            html {
-              zoom: \(zoomRatio);
-            }
-            button, a, [role="button"] {
-              touch-action: manipulation;
-            }
             ::-webkit-scrollbar {
-              width: 3px;
-              height: 3px;
+              width: 2px;
+              height: 2px;
             }
             """
         }
@@ -257,7 +298,7 @@ final class RemoteWebController: ObservableObject {
             el.textContent = `\(escaped)`;
           };
           if (document.head || document.documentElement) inject();
-          else document.addEventListener('DOMContentLoaded', inject);
+          else document.addEventListener('DOMContentLoaded', inject, { once: true });
         })();
         """
     }
@@ -271,6 +312,8 @@ struct RemoteWebView: UIViewRepresentable {
     let zoomPercent: Int
     let desktopUserAgent: Bool
 
+    static let charcoalUIColor = UIColor(red: 28.0/255.0, green: 29.0/255.0, blue: 31.0/255.0, alpha: 1.0)
+
     func makeCoordinator() -> Coordinator {
         Coordinator(controller: controller)
     }
@@ -279,15 +322,18 @@ struct RemoteWebView: UIViewRepresentable {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .default()
         cfg.allowsInlineMediaPlayback = true
-        cfg.mediaTypesRequiringUserActionForPlayback = []
+        cfg.allowsAirPlayForMediaPlayback = false
+        cfg.allowsPictureInPictureMediaPlayback = false
+        cfg.mediaTypesRequiringUserActionForPlayback = .all
+        cfg.dataDetectorTypes = [] // Major battery & CPU win: skip regex scanning every code/chat node
+        cfg.suppressesIncrementalRendering = false
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
         cfg.defaultWebpagePreferences.preferredContentMode = desktopUserAgent ? .desktop : .mobile
 
         let ucc = WKUserContentController()
         let bootstrap = RemoteWebController.buildBootstrapScript(
             performanceMode: performanceMode,
-            compactMobile: compactMobile,
-            zoomPercent: zoomPercent
+            compactMobile: compactMobile
         )
         ucc.addUserScript(WKUserScript(source: bootstrap, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
         ucc.add(context.coordinator, name: "agyDownload")
@@ -299,12 +345,19 @@ struct RemoteWebView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
-        webView.isOpaque = false
-        webView.backgroundColor = .systemBackground
-        webView.scrollView.backgroundColor = .systemBackground
+        webView.allowsLinkPreview = false
+        webView.isOpaque = true
+        webView.backgroundColor = Self.charcoalUIColor
+        webView.underPageBackgroundColor = Self.charcoalUIColor
+        webView.scrollView.backgroundColor = Self.charcoalUIColor
+        webView.scrollView.bounces = true
+        webView.scrollView.alwaysBounceHorizontal = false
+        webView.scrollView.showsHorizontalScrollIndicator = false
         webView.scrollView.keyboardDismissMode = .interactive
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.pageZoom = CGFloat(max(75, min(125, zoomPercent))) / 100.0
 
-        // Clean Safari UA so Google Sign-In works cleanly without 403 disallowed_useragent
+        // Clean Safari UA so Google Sign-In works without 403 disallowed_useragent
         webView.customUserAgent = desktopUserAgent
             ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
             : "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
@@ -369,7 +422,6 @@ struct RemoteWebView: UIViewRepresentable {
             ]
         }
 
-        // Handle target="_blank" and Google Sign-In popups in the same WebView
         func webView(
             _ webView: WKWebView,
             createWebViewWith configuration: WKWebViewConfiguration,
