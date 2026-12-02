@@ -1,0 +1,131 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestBridgeSecurityAndTranscript(t *testing.T) {
+	brain := t.TempDir()
+	convID := "11111111-2222-3333-4444-555555555555"
+	convDir := filepath.Join(brain, convID)
+	logsDir := filepath.Join(convDir, ".system_generated", "logs")
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create sample artifact + image + transcript
+	if err := os.WriteFile(filepath.Join(convDir, "render.png"), []byte("\x89PNG\r\n\x1a\nfake"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(convDir, "plan.md"), []byte("# Plan\nDone."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	transcript := strings.Join([]string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T10:00:00Z","content":"Show me render.png"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:00:02Z","model":"gemini-4-neon-high","thinking":"Inspecting files","input_tokens":100,"output_tokens":20,"tool_calls":[{"name":"read_file","args":{"Path":"plan.md"}}]}`,
+		`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-01T10:00:03Z","content":"# Plan\nDone."}`,
+		`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:00:05Z","model":"gemini-4-neon-high","content":"Here is render.png and plan.md"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(logsDir, "transcript.jsonl"), []byte(transcript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewBridgeServer(ServerOptions{
+		BrainDir: brain,
+		Token:    "test-secret-token-1234567890",
+	})
+	h := srv.Handler()
+
+	// 1. Auth rejection
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", rec.Code)
+	}
+
+	// 2. /pair rejects non-loopback remote addr
+	req = httptest.NewRequest(http.MethodGet, "/pair", nil)
+	req.RemoteAddr = "192.168.1.42:50000"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-loopback /pair, got %d", rec.Code)
+	}
+
+	// 3. Transcript endpoint parses merged assistant turn & inline media
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/conversations/"+convID+"/messages", nil)
+	req.Header.Set("Authorization", "Bearer test-secret-token-1234567890")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 transcript, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var tr TranscriptResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &tr); err != nil {
+		t.Fatal(err)
+	}
+	if len(tr.Messages) != 2 {
+		t.Fatalf("expected 2 turns (user + merged assistant), got %d", len(tr.Messages))
+	}
+	if len(tr.Messages[1].ToolCalls) != 1 || tr.Messages[1].ToolCalls[0].Output != "# Plan\nDone." {
+		t.Fatalf("unexpected tool calls: %+v", tr.Messages[1].ToolCalls)
+	}
+	if len(tr.Messages[1].MediaRefs) < 2 {
+		t.Fatalf("expected inline media refs for render.png and plan.md, got %+v", tr.Messages[1].MediaRefs)
+	}
+
+	// 4. Path traversal & hidden file guard
+	for _, bad := range []string{"../secret.txt", ".system_generated/logs/transcript.jsonl", `..\..\windows\win.ini`} {
+		req = httptest.NewRequest(http.MethodGet, "/api/v1/conversations/"+convID+"/media/file?path="+bad, nil)
+		req.Header.Set("Authorization", "Bearer test-secret-token-1234567890")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for path %q, got %d", bad, rec.Code)
+		}
+	}
+
+	// 5. Legitimate media download
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/conversations/"+convID+"/media/file?path=render.png&download=1", nil)
+	req.Header.Set("Authorization", "Bearer test-secret-token-1234567890")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Disposition"), "attachment") {
+		t.Fatalf("expected 200 attachment download, got %d (%s)", rec.Code, rec.Header().Get("Content-Disposition"))
+	}
+
+	// 6. Multipart upload
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	part, err := mw.CreateFormFile("file", "../weird name (1).png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = part.Write([]byte("\x89PNG\r\n\x1a\nupload"))
+	_ = mw.Close()
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/conversations/"+convID+"/upload", &body)
+	req.Header.Set("Authorization", "Bearer test-secret-token-1234567890")
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 upload, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var up UploadResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &up); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(up.Name, "..") || !strings.HasPrefix(up.RelativePath, "uploads/") {
+		t.Fatalf("unexpected upload response: %+v", up)
+	}
+}

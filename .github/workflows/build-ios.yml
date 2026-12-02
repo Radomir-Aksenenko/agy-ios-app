@@ -1,0 +1,136 @@
+name: Build AgyMobile iOS & Bridge
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    name: Build iOS IPA (macOS)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        run: |
+          XCODE_APP=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "Using $XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned Release iOS app
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project AgyMobile.xcodeproj \
+            -scheme AgyMobile \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+      - name: Package unsigned IPA (AltStore / SideStore / Sideloadly / TrollStore)
+        working-directory: ios
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/AgyMobile.app"
+          test -d "$APP_PATH"
+          rm -rf build/Payload build/AgyMobile-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          cd build
+          zip -qr AgyMobile-unsigned.ipa Payload
+          ls -lh AgyMobile-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AgyMobile-iOS-IPA
+          path: ios/build/AgyMobile-unsigned.ipa
+          retention-days: 30
+
+  build-bridge:
+    name: Test & Build AgyBridge
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Run unit tests
+        working-directory: bridge
+        run: go test -v ./...
+
+      - name: Build cross-platform binaries
+        working-directory: bridge
+        run: |
+          mkdir -p dist
+          GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o dist/agy-bridge-windows-amd64.exe .
+          GOOS=darwin  GOARCH=arm64 go build -ldflags="-s -w" -o dist/agy-bridge-macos-arm64 .
+          GOOS=darwin  GOARCH=amd64 go build -ldflags="-s -w" -o dist/agy-bridge-macos-amd64 .
+          GOOS=linux   GOARCH=amd64 go build -ldflags="-s -w" -o dist/agy-bridge-linux-amd64 .
+          ls -lh dist/
+
+      - name: Upload bridge binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: AgyBridge-Binaries
+          path: bridge/dist/*
+          retention-days: 30
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [ build-ios, build-bridge ]
+    if: github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            TITLE="AgyMobile ${TAG}"
+            PRERELEASE=""
+          else
+            TAG="latest"
+            TITLE="AgyMobile Latest Build"
+            PRERELEASE="--prerelease"
+          fi
+
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          gh release create "$TAG" release-assets/* \
+            --title "$TITLE" \
+            --notes 'Native SwiftUI iOS client (`AgyMobile-unsigned.ipa`) and `agy-bridge` server binaries. Install the `.ipa` via AltStore, SideStore, Sideloadly, TrollStore, or ESign.' \
+            $PRERELEASE

@@ -1,0 +1,352 @@
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"net"
+	"net/http"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+type ServerOptions struct {
+	BrainDir   string
+	AgyBinary  string
+	Token      string
+	DefaultCwd string
+	Version    string
+}
+
+type BridgeServer struct {
+	opts ServerOptions
+
+	mu        sync.RWMutex
+	publicURL string
+
+	modelsMu      sync.Mutex
+	modelsCache   []ModelInfo
+	modelsCacheAt time.Time
+
+	runsMu     sync.Mutex
+	activeRuns map[string]*activeRun
+}
+
+func NewBridgeServer(opts ServerOptions) *BridgeServer {
+	if opts.AgyBinary == "" {
+		opts.AgyBinary = "agy"
+	}
+	if opts.Version == "" {
+		opts.Version = "1.0.0"
+	}
+	return &BridgeServer{
+		opts:       opts,
+		activeRuns: make(map[string]*activeRun),
+	}
+}
+
+func (s *BridgeServer) SetPublicURL(u string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.publicURL = u
+}
+
+func (s *BridgeServer) PublicURL() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.publicURL
+}
+
+func (s *BridgeServer) Shutdown() {
+	s.runsMu.Lock()
+	defer s.runsMu.Unlock()
+	for _, r := range s.activeRuns {
+		r.Cancel()
+	}
+}
+
+func (s *BridgeServer) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/pair", s.handlePairPage)
+	mux.HandleFunc("/api/v1/health", s.requireAuth(s.handleHealth))
+	mux.HandleFunc("/api/v1/models", s.requireAuth(s.handleModels))
+	mux.HandleFunc("/api/v1/conversations", s.requireAuth(s.handleConversations))
+	mux.HandleFunc("/api/v1/conversations/", s.requireAuth(s.handleConversationSubroutes))
+	mux.HandleFunc("/api/v1/uploads", s.requireAuth(s.handleGlobalUpload))
+	mux.HandleFunc("/api/v1/chat/stream", s.requireAuth(s.handleChatStream))
+	mux.HandleFunc("/api/v1/runs/", s.requireAuth(s.handleRunSubroutes))
+	return withSecurityHeaders(mux)
+}
+
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *BridgeServer) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		const prefix = "Bearer "
+		if !strings.HasPrefix(auth, prefix) {
+			writeJSONError(w, http.StatusUnauthorized, "missing bearer token")
+			return
+		}
+		provided := strings.TrimSpace(auth[len(prefix):])
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(s.opts.Token)) != 1 {
+			writeJSONError(w, http.StatusUnauthorized, "invalid bearer token")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *BridgeServer) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	_, agyErr := exec.LookPath(s.opts.AgyBinary)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        "ok",
+		"version":       s.opts.Version,
+		"hostname":      hostnameLabel(),
+		"agy_available": agyErr == nil,
+		"default_cwd":   s.opts.DefaultCwd,
+		"public_url":    s.PublicURL(),
+		"server_time":   time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *BridgeServer) handleModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	models, err := s.listModels(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": models})
+}
+
+func (s *BridgeServer) handleConversations(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	convs, err := s.listConversations(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"conversations": convs})
+}
+
+func (s *BridgeServer) handleConversationSubroutes(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/conversations/")
+	parts := strings.SplitN(rest, "/", 3)
+	if len(parts) == 0 || !isValidConversationID(parts[0]) {
+		writeJSONError(w, http.StatusBadRequest, "invalid conversation id")
+		return
+	}
+	convID := parts[0]
+
+	if len(parts) == 1 || parts[1] == "" {
+		if r.Method == http.MethodDelete {
+			s.handleDeleteConversation(w, r, convID)
+			return
+		}
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	switch parts[1] {
+	case "messages":
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		tr, err := s.readTranscript(convID)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, tr)
+
+	case "watch":
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleWatchConversation(w, r, convID)
+
+	case "media":
+		if len(parts) == 2 || parts[2] == "" {
+			if r.Method != http.MethodGet {
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			items := scanConversationMedia(filepath.Join(s.opts.BrainDir, convID))
+			writeJSON(w, http.StatusOK, map[string]any{"media": items})
+			return
+		}
+		if parts[2] == "file" {
+			if r.Method != http.MethodGet {
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			relPath := r.URL.Query().Get("path")
+			forceDownload := r.URL.Query().Get("download") == "1" || r.URL.Query().Get("download") == "true"
+			s.serveConversationMediaFile(w, r, convID, relPath, forceDownload)
+			return
+		}
+		writeJSONError(w, http.StatusNotFound, "unknown media endpoint")
+
+	case "upload":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		dest := filepath.Join(s.opts.BrainDir, convID, "uploads")
+		s.handleUploadToDir(w, r, dest, "uploads")
+
+	default:
+		writeJSONError(w, http.StatusNotFound, "unknown conversation endpoint")
+	}
+}
+
+func (s *BridgeServer) handleGlobalUpload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	dest := filepath.Join(s.opts.BrainDir, "_mobile_uploads")
+	s.handleUploadToDir(w, r, dest, "_mobile_uploads")
+}
+
+func (s *BridgeServer) handleDeleteConversation(w http.ResponseWriter, r *http.Request, convID string) {
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, s.opts.AgyBinary, "conversations", "clean", "--yes", convID).CombinedOutput()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("clean failed: %v (%s)", err, strings.TrimSpace(string(out))))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": convID})
+}
+
+func (s *BridgeServer) handleRunSubroutes(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/runs/")
+	parts := strings.Split(rest, "/")
+	if len(parts) == 2 && parts[1] == "cancel" && r.Method == http.MethodPost {
+		if s.cancelRun(parts[0]) {
+			writeJSON(w, http.StatusOK, map[string]any{"canceled": parts[0]})
+			return
+		}
+		writeJSONError(w, http.StatusNotFound, "run not found or already finished")
+		return
+	}
+	writeJSONError(w, http.StatusNotFound, "unknown run endpoint")
+}
+
+// handlePairPage serves a localhost-only pairing screen with a QR code so tokens are never exposed over LAN/tunnels.
+func (s *BridgeServer) handlePairPage(w http.ResponseWriter, r *http.Request) {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		writeJSONError(w, http.StatusForbidden, "/pair is restricted to localhost only")
+		return
+	}
+
+	targetURL := s.PublicURL()
+	if targetURL == "" {
+		port := "8787"
+		if _, p, err := net.SplitHostPort(r.Host); err == nil && p != "" {
+			port = p
+		}
+		targetURL = fmt.Sprintf("http://%s:%s", detectLANIP(), port)
+	}
+
+	pairLink := buildPairingLink(targetURL, s.opts.Token, hostnameLabel())
+	data := struct {
+		BaseURL  string
+		Token    string
+		PairLink string
+		Host     string
+		IsTunnel bool
+	}{
+		BaseURL:  targetURL,
+		Token:    s.opts.Token,
+		PairLink: pairLink,
+		Host:     hostnameLabel(),
+		IsTunnel: s.PublicURL() != "",
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = pairPageTmpl.Execute(w, data)
+}
+
+var pairPageTmpl = template.Must(template.New("pair").Parse(`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Pair AgyMobile iOS</title>
+<style>
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0c0e14; color: #eef2ff; display: grid; place-items: center; min-height: 100vh; padding: 24px; box-sizing: border-box; }
+  .card { max-width: 460px; width: 100%; background: #151924; border: 1px solid #262d40; border-radius: 20px; padding: 28px; box-shadow: 0 20px 50px rgba(0,0,0,.45); }
+  h1 { margin: 0 0 6px; font-size: 22px; font-weight: 700; }
+  p { margin: 0 0 18px; color: #9aa5c4; font-size: 14px; line-height: 1.5; }
+  .badge { display: inline-block; font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; background: #1e2948; color: #8fb4ff; margin-bottom: 16px; }
+  .qr-wrap { background: #ffffff; border-radius: 14px; padding: 16px; display: flex; justify-content: center; margin-bottom: 18px; }
+  .field { background: #0e121b; border: 1px solid #252c3f; border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; color: #cbd5f5; }
+  .label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: #7e8bb0; margin-bottom: 4px; display: block; }
+  button { width: 100%; padding: 11px 14px; border: 0; border-radius: 10px; background: #4f7cff; color: #fff; font-weight: 600; font-size: 14px; cursor: pointer; }
+  button:hover { background: #3f6cf5; }
+</style>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+</head>
+<body>
+  <div class="card">
+    <span class="badge">{{if .IsTunnel}}Cloudflare Tunnel Active{{else}}Local Network / Tailscale{{end}} · {{.Host}}</span>
+    <h1>Pair AgyMobile</h1>
+    <p>Open AgyMobile on your iPhone, tap <strong>Scan QR Code</strong>, and point your camera here.</p>
+    <div class="qr-wrap"><div id="qr"></div></div>
+    <span class="label">Server URL</span>
+    <div class="field">{{.BaseURL}}</div>
+    <span class="label">Bearer Token</span>
+    <div class="field">{{.Token}}</div>
+    <button onclick="navigator.clipboard.writeText('{{.PairLink}}'); this.textContent='Copied Pairing Link!';">Copy Pairing Link</button>
+  </div>
+  <script>
+    if (window.qrcode) {
+      var q = qrcode(0, 'M');
+      q.addData({{.PairLink}});
+      q.make();
+      document.getElementById('qr').innerHTML = q.createSvgTag({ cellSize: 5, margin: 2 });
+    }
+  </script>
+</body>
+</html>`))
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}

@@ -1,0 +1,475 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+type ChatStreamRequest struct {
+	ConversationID  string   `json:"conversation_id,omitempty"`
+	Prompt          string   `json:"prompt"`
+	Model           string   `json:"model,omitempty"`
+	Effort          string   `json:"effort,omitempty"`
+	Mode            string   `json:"mode,omitempty"`
+	Cwd             string   `json:"cwd,omitempty"`
+	SkipPermissions bool     `json:"skip_permissions,omitempty"`
+	AttachmentPaths []string `json:"attachment_paths,omitempty"`
+}
+
+type activeRun struct {
+	RunID          string
+	ConversationID string
+	Cancel         context.CancelFunc
+	StartedAt      time.Time
+}
+
+// SSEEvent is the unified event envelope sent to iOS clients over Server-Sent Events.
+type SSEEvent struct {
+	Type           string          `json:"type"` // run_started | init | delta | thinking | tool | result | error | done
+	RunID          string          `json:"run_id,omitempty"`
+	ConversationID string          `json:"conversation_id,omitempty"`
+	StepIndex      int             `json:"step_index,omitempty"`
+	TextDelta      string          `json:"text_delta,omitempty"`
+	Tool           *ToolCallRecord `json:"tool,omitempty"`
+	Response       string          `json:"response,omitempty"`
+	Status         string          `json:"status,omitempty"`
+	Error          string          `json:"error,omitempty"`
+	Usage          *UsageRecord    `json:"usage,omitempty"`
+	DurationSec    float64         `json:"duration_seconds,omitempty"`
+}
+
+func (s *BridgeServer) isRunActiveForConversation(convID string) bool {
+	s.runsMu.Lock()
+	defer s.runsMu.Unlock()
+	for _, r := range s.activeRuns {
+		if r.ConversationID == convID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *BridgeServer) registerRun(runID, convID string, cancel context.CancelFunc) {
+	s.runsMu.Lock()
+	defer s.runsMu.Unlock()
+	s.activeRuns[runID] = &activeRun{
+		RunID:          runID,
+		ConversationID: convID,
+		Cancel:         cancel,
+		StartedAt:      time.Now(),
+	}
+}
+
+func (s *BridgeServer) updateRunConversationID(runID, convID string) {
+	s.runsMu.Lock()
+	defer s.runsMu.Unlock()
+	if r, ok := s.activeRuns[runID]; ok && convID != "" {
+		r.ConversationID = convID
+	}
+}
+
+func (s *BridgeServer) unregisterRun(runID string) {
+	s.runsMu.Lock()
+	defer s.runsMu.Unlock()
+	delete(s.activeRuns, runID)
+}
+
+func (s *BridgeServer) cancelRun(runID string) bool {
+	s.runsMu.Lock()
+	r, ok := s.activeRuns[runID]
+	s.runsMu.Unlock()
+	if !ok {
+		return false
+	}
+	r.Cancel()
+	return true
+}
+
+func (s *BridgeServer) handleChatStream(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
+	var req ChatStreamRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	req.Prompt = strings.TrimSpace(req.Prompt)
+	if req.Prompt == "" && len(req.AttachmentPaths) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "prompt cannot be empty")
+		return
+	}
+	if req.ConversationID != "" && !isValidConversationID(req.ConversationID) {
+		writeJSONError(w, http.StatusBadRequest, "invalid conversation_id")
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSONError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+
+	promptText := req.Prompt
+	if len(req.AttachmentPaths) > 0 {
+		var validPaths []string
+		for _, p := range req.AttachmentPaths {
+			if abs, err := s.validateUploadedAttachmentPath(p); err == nil {
+				validPaths = append(validPaths, abs)
+			}
+		}
+		if len(validPaths) > 0 {
+			var b strings.Builder
+			if promptText != "" {
+				b.WriteString(promptText)
+				b.WriteString("\n\n")
+			}
+			b.WriteString("[Attached files from mobile client — inspect with read_file if relevant:]\n")
+			for _, vp := range validPaths {
+				b.WriteString("- ")
+				b.WriteString(vp)
+				b.WriteByte('\n')
+			}
+			promptText = b.String()
+		}
+	}
+
+	args := []string{"-p", promptText, "--output-format", "stream-json"}
+	if req.ConversationID != "" {
+		args = append(args, "--conversation", req.ConversationID)
+	}
+	if req.Model != "" {
+		args = append(args, "--model", req.Model)
+	}
+	if req.Effort != "" {
+		args = append(args, "--effort", req.Effort)
+	}
+	if req.Mode != "" {
+		args = append(args, "--mode", req.Mode)
+	}
+	if req.SkipPermissions {
+		args = append(args, "--dangerously-skip-permissions")
+	}
+
+	runCtx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	runID, _ := generateToken(8)
+	s.registerRun(runID, req.ConversationID, cancel)
+	defer s.unregisterRun(runID)
+
+	cmd := exec.CommandContext(runCtx, s.opts.AgyBinary, args...)
+	cwd := strings.TrimSpace(req.Cwd)
+	if cwd == "" {
+		cwd = s.opts.DefaultCwd
+	}
+	if cwd != "" {
+		if fi, err := os.Stat(cwd); err == nil && fi.IsDir() {
+			cmd.Dir = cwd
+		}
+	}
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to attach stdout")
+		return
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to attach stderr")
+		return
+	}
+
+	if err := cmd.Start(); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to launch agy: "+err.Error())
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	writeSSE := func(ev SSEEvent) {
+		b, err := json.Marshal(ev)
+		if err != nil {
+			return
+		}
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+		flusher.Flush()
+	}
+
+	writeSSE(SSEEvent{
+		Type:           "run_started",
+		RunID:          runID,
+		ConversationID: req.ConversationID,
+	})
+
+	stderrDone := make(chan string, 1)
+	go func() {
+		raw, _ := io.ReadAll(io.LimitReader(stderr, 32*1024))
+		stderrDone <- strings.TrimSpace(string(raw))
+	}()
+
+	// Periodic SSE heartbeat keeps Cloudflare/proxies/iOS connections alive during long tool calls.
+	hbStop := make(chan struct{})
+	go func() {
+		t := time.NewTicker(15 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				_, _ = fmt.Fprint(w, ": ping\n\n")
+				flusher.Flush()
+			case <-hbStop:
+				return
+			case <-runCtx.Done():
+				return
+			}
+		}
+	}()
+
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, 128*1024), 8*1024*1024)
+	var lastConvID = req.ConversationID
+	sawResult := false
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var raw map[string]json.RawMessage
+		if json.Unmarshal([]byte(line), &raw) != nil {
+			continue
+		}
+		var evName string
+		_ = json.Unmarshal(raw["event"], &evName)
+
+		switch evName {
+		case "init":
+			writeSSE(SSEEvent{
+				Type:           "init",
+				RunID:          runID,
+				ConversationID: lastConvID,
+			})
+
+		case "step_update":
+			var su struct {
+				ConversationID string  `json:"conversation_id"`
+				StepIndex      int     `json:"step_index"`
+				State          string  `json:"state"`
+				StepType       string  `json:"step_type"`
+				ToolName       string  `json:"tool_name"`
+				TextDelta      string  `json:"text_delta"`
+				DurationSec    float64 `json:"duration_seconds"`
+				ToolInfo       *struct {
+					Name       string          `json:"name"`
+					Parameters json.RawMessage `json:"parameters"`
+					Output     string          `json:"output"`
+					Error      *struct {
+						Type    string `json:"type"`
+						Message string `json:"message"`
+					} `json:"error"`
+				} `json:"tool_info"`
+				Usage *UsageRecord `json:"usage"`
+			}
+			if json.Unmarshal(raw["step_update"], &su) != nil {
+				continue
+			}
+			if su.ConversationID != "" && su.ConversationID != lastConvID {
+				lastConvID = su.ConversationID
+				s.updateRunConversationID(runID, lastConvID)
+			}
+			if su.TextDelta != "" {
+				writeSSE(SSEEvent{
+					Type:           "delta",
+					RunID:          runID,
+					ConversationID: lastConvID,
+					StepIndex:      su.StepIndex,
+					TextDelta:      su.TextDelta,
+				})
+			}
+			if su.StepType == "tool" || su.ToolName != "" || su.ToolInfo != nil {
+				tName := su.ToolName
+				var argsJSON, summary, output, errMsg string
+				if su.ToolInfo != nil {
+					if su.ToolInfo.Name != "" {
+						tName = su.ToolInfo.Name
+					}
+					argsJSON = compactJSON(su.ToolInfo.Parameters, 600)
+					summary = summarizeToolArgs(tName, su.ToolInfo.Parameters)
+					output = truncateStr(strings.TrimSpace(su.ToolInfo.Output), 1200)
+					if su.ToolInfo.Error != nil {
+						errMsg = truncateStr(su.ToolInfo.Error.Message, 400)
+					}
+				}
+				status := "running"
+				if su.State == "DONE" {
+					status = "done"
+					if errMsg != "" {
+						status = "error"
+					}
+				}
+				writeSSE(SSEEvent{
+					Type:           "tool",
+					RunID:          runID,
+					ConversationID: lastConvID,
+					StepIndex:      su.StepIndex,
+					Tool: &ToolCallRecord{
+						ID:       fmt.Sprintf("live-%d", su.StepIndex),
+						Name:     tName,
+						Summary:  summary,
+						ArgsJSON: argsJSON,
+						Output:   output,
+						Error:    errMsg,
+						Status:   status,
+					},
+				})
+			}
+
+		case "result":
+			var res struct {
+				ConversationID string       `json:"conversation_id"`
+				Status         string       `json:"status"`
+				Response       string       `json:"response"`
+				Error          string       `json:"error"`
+				DurationSec    float64      `json:"duration_seconds"`
+				Usage          *UsageRecord `json:"usage"`
+			}
+			if json.Unmarshal(raw["result"], &res) == nil {
+				sawResult = true
+				if res.ConversationID != "" {
+					lastConvID = res.ConversationID
+					s.updateRunConversationID(runID, lastConvID)
+				}
+				writeSSE(SSEEvent{
+					Type:           "result",
+					RunID:          runID,
+					ConversationID: lastConvID,
+					Status:         res.Status,
+					Response:       res.Response,
+					Error:          res.Error,
+					DurationSec:    res.DurationSec,
+					Usage:          res.Usage,
+				})
+			}
+		}
+	}
+
+	close(hbStop)
+	waitErr := cmd.Wait()
+	errText := <-stderrDone
+
+	if !sawResult && waitErr != nil {
+		msg := errText
+		if msg == "" {
+			msg = waitErr.Error()
+		}
+		if runCtx.Err() != nil {
+			writeSSE(SSEEvent{
+				Type:           "result",
+				RunID:          runID,
+				ConversationID: lastConvID,
+				Status:         "CANCELED",
+				Error:          "Canceled",
+			})
+		} else {
+			writeSSE(SSEEvent{
+				Type:           "error",
+				RunID:          runID,
+				ConversationID: lastConvID,
+				Error:          msg,
+			})
+		}
+	}
+
+	writeSSE(SSEEvent{
+		Type:           "done",
+		RunID:          runID,
+		ConversationID: lastConvID,
+	})
+}
+
+// validateUploadedAttachmentPath only permits files inside the bridge's brain uploads folders.
+func (s *BridgeServer) validateUploadedAttachmentPath(raw string) (string, error) {
+	absBrain, err := filepath.Abs(s.opts.BrainDir)
+	if err != nil {
+		return "", err
+	}
+	absTarget, err := filepath.Abs(raw)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(absBrain, absTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("attachment outside brain directory")
+	}
+	if _, err := os.Stat(absTarget); err != nil {
+		return "", err
+	}
+	return absTarget, nil
+}
+
+// handleWatchConversation tails transcript.jsonl mtime/size and notifies the iOS client when desktop Antigravity updates a chat.
+func (s *BridgeServer) handleWatchConversation(w http.ResponseWriter, r *http.Request, convID string) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSONError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	tp := filepath.Join(s.opts.BrainDir, convID, ".system_generated", "logs", "transcript.jsonl")
+	var lastSize int64 = -1
+	var lastMod time.Time
+
+	if fi, err := os.Stat(tp); err == nil {
+		lastSize = fi.Size()
+		lastMod = fi.ModTime()
+	}
+
+	ticker := time.NewTicker(1200 * time.Millisecond)
+	defer ticker.Stop()
+	hb := time.NewTicker(15 * time.Second)
+	defer hb.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-hb.C:
+			_, _ = fmt.Fprint(w, ": ping\n\n")
+			flusher.Flush()
+		case <-ticker.C:
+			fi, err := os.Stat(tp)
+			if err != nil {
+				continue
+			}
+			if fi.Size() != lastSize || !fi.ModTime().Equal(lastMod) {
+				lastSize = fi.Size()
+				lastMod = fi.ModTime()
+				payload, _ := json.Marshal(map[string]any{
+					"type":            "transcript_updated",
+					"conversation_id": convID,
+					"updated_at":      lastMod.UTC().Format(time.RFC3339),
+				})
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
+				flusher.Flush()
+			}
+		}
+	}
+}

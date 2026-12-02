@@ -1,0 +1,22 @@
+# macOS & Xcode
+.DS_Store
+*.xcuserstate
+*.xcuserdata
+ios/AgyMobile.xcodeproj
+ios/build/
+ios/DerivedData/
+*.ipa
+*.xcarchive
+*.mobileprovision
+*.p12
+
+# Go build outputs
+bridge/agy-bridge
+bridge/agy-bridge.exe
+bridge/dist/
+
+# Local secrets / runtime configs
+.env
+.env.*
+config.json
+*.log
