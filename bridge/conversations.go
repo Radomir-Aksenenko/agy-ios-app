@@ -320,7 +320,7 @@ func (s *BridgeServer) readTranscript(convID string) (*TranscriptResponse, error
 	// Collapse raw transcript steps into clean conversational turns:
 	// - USER_INPUT -> user message
 	// - Consecutive PLANNER_RESPONSE + GENERIC (tool outputs) -> merged into one assistant turn
-	var messages []ChatMessage
+	messages := []ChatMessage{}
 	var pendingAssistant *ChatMessage
 	pendingToolIdx := 0
 

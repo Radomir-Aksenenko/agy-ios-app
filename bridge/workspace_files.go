@@ -112,7 +112,7 @@ func (s *BridgeServer) handleWorkspaceListFiles(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	var out []WorkspaceFileEntry
+	out := []WorkspaceFileEntry{}
 	for _, ent := range entries {
 		name := ent.Name()
 		if name == ".git" || name == "node_modules" || name == ".DS_Store" {

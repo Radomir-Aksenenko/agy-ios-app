@@ -280,7 +280,7 @@ func (s *BridgeServer) skillRoots() []struct{ label, dir string } {
 }
 
 func (s *BridgeServer) discoverSkills() []SkillInfo {
-	var out []SkillInfo
+	out := []SkillInfo{}
 	seen := make(map[string]bool)
 	for _, root := range s.skillRoots() {
 		entries, err := os.ReadDir(root.dir)
@@ -378,7 +378,7 @@ func (s *BridgeServer) listMCPServers(ctx context.Context) []MCPServerInfo {
 	if err != nil {
 		return []MCPServerInfo{}
 	}
-	var servers []MCPServerInfo
+	servers := []MCPServerInfo{}
 	scanner := bufio.NewScanner(strings.NewReader(string(out)))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -523,7 +523,7 @@ func (s *BridgeServer) listSubagents(parentConvID string) ([]ConversationSummary
 	}
 	defer rows.Close()
 
-	var subs []ConversationSummary
+	subs := []ConversationSummary{}
 	for rows.Next() {
 		var id, title, preview, modRaw, status, agentName string
 		var steps int
@@ -593,7 +593,7 @@ func (s *BridgeServer) searchConversationsFTS(query string, limit int) ([]Search
 	}
 	defer rows.Close()
 
-	var hits []SearchHit
+	hits := []SearchHit{}
 	for rows.Next() {
 		var cid, title, proj, snip, modRaw string
 		if rows.Scan(&cid, &title, &proj, &snip, &modRaw) != nil {

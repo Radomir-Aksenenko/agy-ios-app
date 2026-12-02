@@ -96,7 +96,7 @@ func countConversationMedia(convDir string) int {
 }
 
 func scanConversationMedia(convDir string) []MediaItem {
-	var items []MediaItem
+	items := []MediaItem{}
 	info, err := os.Stat(convDir)
 	if err != nil || !info.IsDir() {
 		return items

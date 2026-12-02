@@ -274,7 +274,7 @@ func (s *BridgeServer) loadWorkspaceSnapshot(includeArchived, includeSubagents b
 		}
 	}
 
-	var convs []ConversationSummary
+	convs := []ConversationSummary{}
 	seenConv := make(map[string]bool)
 
 	if _, err := os.Stat(dbPath); err == nil {
