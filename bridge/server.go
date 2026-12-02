@@ -592,6 +592,23 @@ func (s *BridgeServer) handlePairPage(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "/pair is restricted to localhost only")
 		return
 	}
+	// Reject requests arriving through local reverse proxies/tunnels (e.g. cloudflared on 127.0.0.1).
+	for _, hdr := range []string{"CF-Connecting-IP", "Cf-Ray", "X-Forwarded-For", "X-Real-IP", "True-Client-IP", "Forwarded"} {
+		if strings.TrimSpace(r.Header.Get(hdr)) != "" {
+			writeJSONError(w, http.StatusForbidden, "/pair is disabled over tunnels and proxies")
+			return
+		}
+	}
+	reqHost := strings.ToLower(strings.TrimSpace(r.Host))
+	if reqHost != "" {
+		if h, _, splitErr := net.SplitHostPort(reqHost); splitErr == nil {
+			reqHost = h
+		}
+		if reqHost != "127.0.0.1" && reqHost != "localhost" && reqHost != "::1" && reqHost != "[::1]" {
+			writeJSONError(w, http.StatusForbidden, "/pair is restricted to localhost Host header")
+			return
+		}
+	}
 
 	targetURL := s.PublicURL()
 	if targetURL == "" {

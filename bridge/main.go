@@ -35,6 +35,7 @@ func main() {
 	brainDirFlag := flag.String("brain-dir", "", "Override Antigravity brain directory (default ~/.gemini/antigravity/brain)")
 	agyBinFlag := flag.String("agy", "agy", "Path to agy CLI executable")
 	defaultCwdFlag := flag.String("cwd", "", "Default working directory for new conversations")
+	publicURLFlag := flag.String("public-url", "", "Public HTTPS URL for QR pairing (e.g. https://agy.example.com)")
 	tunnelFlag := flag.Bool("tunnel", false, "Start a Cloudflare Quick Tunnel (requires cloudflared)")
 	regenToken := flag.Bool("regen-token", false, "Regenerate bearer auth token and exit")
 	flag.Parse()
@@ -82,6 +83,9 @@ func main() {
 		DefaultCwd: cfg.DefaultCwd,
 		Version:    "1.0.0",
 	})
+	if *publicURLFlag != "" {
+		srv.SetPublicURL(strings.TrimRight(strings.TrimSpace(*publicURLFlag), "/"))
+	}
 
 	addr := fmt.Sprintf("%s:%d", *hostFlag, cfg.Port)
 	httpServer := &http.Server{

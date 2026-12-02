@@ -55,13 +55,22 @@ func TestBridgeSecurityAndTranscript(t *testing.T) {
 		t.Fatalf("expected 401 without token, got %d", rec.Code)
 	}
 
-	// 2. /pair rejects non-loopback remote addr
+	// 2. /pair rejects non-loopback remote addr and proxied/tunneled loopback requests
 	req = httptest.NewRequest(http.MethodGet, "/pair", nil)
 	req.RemoteAddr = "192.168.1.42:50000"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for non-loopback /pair, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "http://agy.example.com/pair", nil)
+	req.RemoteAddr = "127.0.0.1:50000"
+	req.Header.Set("CF-Connecting-IP", "203.0.113.10")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for tunneled /pair, got %d", rec.Code)
 	}
 
 	// 3. Transcript endpoint parses merged assistant turn & inline media
