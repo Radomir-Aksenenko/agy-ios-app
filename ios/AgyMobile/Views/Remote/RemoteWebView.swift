@@ -176,6 +176,68 @@ final class RemoteWebController: ObservableObject {
         await store.removeData(ofTypes: types, for: records)
     }
 
+    // Injected at documentStart: tells Google's React SPA to use reduced motion and caps rAF to 30fps (huge battery win on 120Hz ProMotion)
+    static func buildBatteryStartScript(performanceMode: Bool) -> String {
+        guard performanceMode else { return "" }
+        return """
+        (() => {
+          if (window.__agyBatteryPatched) return;
+          window.__agyBatteryPatched = true;
+
+          // Force prefers-reduced-motion: reduce so React disables JS/CSS animations natively
+          const origMatchMedia = window.matchMedia ? window.matchMedia.bind(window) : null;
+          if (origMatchMedia) {
+            window.matchMedia = function(query) {
+              if (typeof query === 'string' && query.includes('prefers-reduced-motion')) {
+                const isReduce = query.includes('reduce');
+                return {
+                  matches: isReduce,
+                  media: query,
+                  onchange: null,
+                  addListener: function() {},
+                  removeListener: function() {},
+                  addEventListener: function() {},
+                  removeEventListener: function() {},
+                  dispatchEvent: function() { return false; }
+                };
+              }
+              return origMatchMedia(query);
+            };
+          }
+
+          // Cap requestAnimationFrame to ~30fps (33ms) and pause completely when backgrounded
+          const origRAF = window.requestAnimationFrame ? window.requestAnimationFrame.bind(window) : null;
+          const origCancelRAF = window.cancelAnimationFrame ? window.cancelAnimationFrame.bind(window) : null;
+          if (origRAF && origCancelRAF) {
+            let nextId = 1;
+            const timers = new Map();
+            let lastRun = 0;
+            window.requestAnimationFrame = function(cb) {
+              const id = nextId++;
+              const delay = (document.hidden || window.__agyBgPaused) ? 500 : Math.max(0, 33 - (performance.now() - lastRun));
+              const t = setTimeout(() => {
+                timers.delete(id);
+                if (document.hidden || window.__agyBgPaused) return;
+                lastRun = performance.now();
+                origRAF(cb);
+              }, delay);
+              timers.set(id, t);
+              return id;
+            };
+            window.cancelAnimationFrame = function(id) {
+              const t = timers.get(id);
+              if (t !== undefined) {
+                clearTimeout(t);
+                timers.delete(id);
+              } else {
+                origCancelRAF(id);
+              }
+            };
+          }
+        })();
+        """
+    }
+
     static func buildBootstrapScript(performanceMode: Bool, compactMobile: Bool) -> String {
         let visual = buildVisualPreferencesJS(
             performanceMode: performanceMode,
@@ -224,54 +286,12 @@ final class RemoteWebController: ObservableObject {
               });
             } catch (e) {}
           }, true);
-
-          // Battery-friendly debounced MutationObserver (zero polling when idle!)
-          let wasBusy = false;
-          let debounceTimer = null;
-          let idleTimer = null;
-          const findStop = () => document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Cancel" i], button[title*="Stop" i], [data-testid*="stop" i]');
-          const evaluateBusy = () => {
-            const stopBtn = findStop();
-            const busy = Boolean(stopBtn && stopBtn.offsetParent !== null);
-            if (busy) {
-              wasBusy = true;
-              if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
-            } else if (wasBusy && !idleTimer) {
-              idleTimer = setTimeout(() => {
-                const stillStop = findStop();
-                if (!stillStop || stillStop.offsetParent === null) {
-                  wasBusy = false;
-                  window.webkit.messageHandlers.agyNotify.postMessage({
-                    title: document.title || 'Antigravity',
-                    body: 'Finished working in your desktop session.'
-                  });
-                }
-                idleTimer = null;
-              }, 2200);
-            }
-          };
-
-          const startObserver = () => {
-            if (!document.body) return;
-            const obs = new MutationObserver(() => {
-              if (window.__agyBgPaused && !wasBusy) return;
-              if (debounceTimer) return;
-              debounceTimer = setTimeout(() => {
-                debounceTimer = null;
-                evaluateBusy();
-              }, 600);
-            });
-            obs.observe(document.body, { childList: true, subtree: true });
-          };
-          if (document.body) startObserver();
-          else document.addEventListener('DOMContentLoaded', startObserver, { once: true });
         })();
         \(visual)
         """
     }
 
     static func buildVisualPreferencesJS(performanceMode: Bool, compactMobile: Bool) -> String {
-        // NOTE: Never apply CSS `zoom` on html — it shrinks 100vw/100vh and causes a white border strip on iOS!
         var css = """
         html, body, #root, #app {
           width: 100% !important;
@@ -293,13 +313,17 @@ final class RemoteWebController: ObservableObject {
         """
 
         if performanceMode {
-            // Strip GPU-heavy blurs, smooth-scroll jank, and expensive shadows to save battery & stay 60/120fps
+            // Hard-kill continuous GPU animations, blurs, filters, and shadow repaints
             css += """
             *, *::before, *::after {
+              animation: none !important;
+              animation-duration: 0s !important;
+              transition: none !important;
               backdrop-filter: none !important;
               -webkit-backdrop-filter: none !important;
+              filter: none !important;
+              box-shadow: none !important;
               scroll-behavior: auto !important;
-              transition-duration: 0.06s !important;
             }
             pre, code, [class*="scroll"], [class*="Scroll"] {
               -webkit-overflow-scrolling: touch !important;
@@ -360,12 +384,16 @@ struct RemoteWebView: UIViewRepresentable {
         cfg.allowsAirPlayForMediaPlayback = false
         cfg.allowsPictureInPictureMediaPlayback = false
         cfg.mediaTypesRequiringUserActionForPlayback = .all
-        cfg.dataDetectorTypes = [] // Major battery & CPU win: skip regex scanning every code/chat node
+        cfg.dataDetectorTypes = []
         cfg.suppressesIncrementalRendering = false
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
         cfg.defaultWebpagePreferences.preferredContentMode = desktopUserAgent ? .desktop : .mobile
 
         let ucc = WKUserContentController()
+        let startScript = RemoteWebController.buildBatteryStartScript(performanceMode: performanceMode)
+        if !startScript.isEmpty {
+            ucc.addUserScript(WKUserScript(source: startScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        }
         let bootstrap = RemoteWebController.buildBootstrapScript(
             performanceMode: performanceMode,
             compactMobile: compactMobile
@@ -373,7 +401,6 @@ struct RemoteWebView: UIViewRepresentable {
         ucc.addUserScript(WKUserScript(source: bootstrap, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
         ucc.add(context.coordinator, name: "agyDownload")
         ucc.add(context.coordinator, name: "agyMedia")
-        ucc.add(context.coordinator, name: "agyNotify")
         cfg.userContentController = ucc
 
         let webView = CleanWKWebView(frame: .zero, configuration: cfg)
@@ -393,7 +420,6 @@ struct RemoteWebView: UIViewRepresentable {
         webView.pageZoom = CGFloat(max(75, min(125, zoomPercent))) / 100.0
         webView.hideKeyboardAccessoryBar()
 
-        // Clean Safari UA so Google Sign-In works without 403 disallowed_useragent
         webView.customUserAgent = desktopUserAgent
             ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
             : "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
@@ -577,18 +603,6 @@ struct RemoteWebView: UIViewRepresentable {
                     self.controller.extractedMedia = decoded
                     self.controller.isExtractingMedia = false
                     self.controller.showMediaGallery = true
-                }
-
-            case "agyNotify":
-                let title = (dict["title"] as? String) ?? "Antigravity"
-                let body = (dict["body"] as? String) ?? "Finished working."
-                Task { @MainActor in
-                    await NotificationManager.shared.notifyCompletion(
-                        conversationID: nil,
-                        title: title,
-                        preview: body,
-                        isError: false
-                    )
                 }
 
             default:

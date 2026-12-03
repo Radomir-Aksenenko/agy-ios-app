@@ -8,8 +8,10 @@ struct ChatView: View {
     @State private var draftText = ""
     @State private var showMediaSheet = false
     @State private var showInspectorSheet = false
+    @State private var showDesktopRemoteSheet = false
     @State private var selectedMedia: MediaItem?
     @State private var initialPromptSent = false
+    @AppStorage("agymobile.remote.url") private var savedRemoteURL: String = "https://antigravity.google.com/"
 
     let initialPrompt: String?
     let onConversationCreated: ((String) -> Void)?
@@ -173,6 +175,12 @@ struct ChatView: View {
                     }
 
                     Button {
+                        showDesktopRemoteSheet = true
+                    } label: {
+                        Image(systemName: "globe")
+                    }
+
+                    Button {
                         showMediaSheet = true
                     } label: {
                         HStack(spacing: 4) {
@@ -190,6 +198,16 @@ struct ChatView: View {
                 } label: {
                     Image(systemName: "sidebar.right")
                 }
+            }
+        }
+        .sheet(isPresented: $showDesktopRemoteSheet) {
+            NavigationStack {
+                RemoteWorkspaceView(onSwitchToNative: { showDesktopRemoteSheet = false })
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("Close") { showDesktopRemoteSheet = false }
+                        }
+                    }
             }
         }
         .sheet(isPresented: $showMediaSheet) {

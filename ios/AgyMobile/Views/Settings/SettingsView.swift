@@ -3,6 +3,8 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var notificationManager: NotificationManager
+    @AppStorage("agymobile.primaryMode") private var primaryMode: String = "native"
+    @AppStorage("agymobile.remote.url") private var savedRemoteURL: String = "https://antigravity.google.com/"
     @State private var showAddServer = false
     @State private var cacheSizeBytes: Int64 = 0
     @State private var defaultCwdDraft = ""
@@ -24,6 +26,17 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Picker("App Mode", selection: $primaryMode) {
+                        Text("Native SwiftUI (Fast, Low Battery)").tag("native")
+                        Text("Desktop Remote (WebView)").tag("remote")
+                    }
+                } header: {
+                    Text("Interface Mode")
+                } footer: {
+                    Text("Native SwiftUI uses zero WebKit memory/battery. Switch to Desktop Remote whenever you want the exact web session.")
+                }
+
                 Section("Connected Servers") {
                     ForEach(appState.profiles) { profile in
                         Button {

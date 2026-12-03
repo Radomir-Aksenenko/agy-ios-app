@@ -6,6 +6,8 @@ struct RemoteWorkspaceView: View {
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var notificationManager: NotificationManager
 
+    var onSwitchToNative: (() -> Void)? = nil
+
     @StateObject private var controller = RemoteWebController()
 
     @AppStorage("agymobile.remote.url") private var savedRemoteURL: String = "https://antigravity.google.com/"
@@ -17,7 +19,6 @@ struct RemoteWorkspaceView: View {
     // Hidden by default for 100% clean edge-to-edge UI; shake the phone to toggle!
     @State private var showTopBar = false
     @State private var showRemoteSettings = false
-    @State private var showBridgeMode = false
 
     private let charcoalBg = Color(red: 28.0/255.0, green: 29.0/255.0, blue: 31.0/255.0)
 
@@ -108,14 +109,9 @@ struct RemoteWorkspaceView: View {
                 onOpenBridge: {
                     showRemoteSettings = false
                     showTopBar = false
-                    showBridgeMode = true
+                    onSwitchToNative?()
                 }
             )
-        }
-        .fullScreenCover(isPresented: $showBridgeMode) {
-            BridgeCompanionShell(onClose: { showBridgeMode = false })
-                .environmentObject(appState)
-                .environmentObject(notificationManager)
         }
         .task {
             _ = await notificationManager.requestPermissionIfNeeded()
@@ -196,9 +192,9 @@ struct RemoteWorkspaceView: View {
 
                 Button {
                     showTopBar = false
-                    showBridgeMode = true
+                    onSwitchToNative?()
                 } label: {
-                    Label("Native Bridge & Quotas", systemImage: "cpu")
+                    Label("Switch to Native SwiftUI (Low Battery)", systemImage: "bolt.fill")
                 }
 
                 Divider()
